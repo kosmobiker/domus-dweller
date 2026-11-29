@@ -162,20 +162,7 @@ extracted AS (
                     NULLIF(lower(trim(dj->>'property_type_source')), ''),
                     NULLIF(lower(trim(j->>'property_type_source')), '')
                 ) = 'pokoje' THEN 'room'
-                WHEN regexp_matches(
-                    lower(COALESCE(j->>'title', dj->>'title', '')),
-                    '(?:^|[^a-ząćęłńóśźż])(mieszkani[a-ząćęłńóśźż]*|kawalerk[a-ząćęłńóśźż]*|kawalerce|apartament[a-ząćęłńóśźż]*|garsonier[a-ząćęłńóśźż]*)(?:$|[^a-ząćęłńóśźż])'
-                ) THEN 'flat'
-                WHEN regexp_matches(
-                    lower(COALESCE(j->>'title', dj->>'title', '')),
-                    '(?:^|[^a-ząćęłńóśźż])(dom(?:u|em|y|ek|ku|kiem)?|bli[zź]niak[a-ząćęłńóśźż]*|szeregow(?:iec|c[a-ząćęłńóśźż]*|[oó]wk[a-ząćęłńóśźż]*))(?:$|[^a-ząćęłńóśźż])'
-                ) THEN 'house'
-                WHEN mode = 'rent'
-                 AND regexp_matches(
-                    lower(COALESCE(j->>'title', dj->>'title', '')),
-                    '(?:^|[^a-ząćęłńóśźż])(pok[oó]j|pokoju|stancj[aąeęi])(?:$|[^a-ząćęłńóśźż])'
-                ) THEN 'room'
-                ELSE 'unknown'
+                ELSE {{ infer_property_type_from_title("COALESCE(j->>'title', dj->>'title', '')", "mode") }}
             END
         ) as property_type,
         j->>'title' as title,

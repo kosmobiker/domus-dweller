@@ -8,7 +8,12 @@ WITH latest_version AS (
         ORDER BY dbt_valid_from DESC, (dbt_valid_to IS NULL) DESC
     ) = 1
 )
-SELECT v.*
+SELECT v.* REPLACE (
+    COALESCE(
+        NULLIF(TRIM(v.property_type), ''),
+        {{ infer_property_type_from_title("v.title", "v.mode") }}
+    ) AS property_type
+)
 FROM latest_version v
 JOIN {{ ref('listing_identity') }} i
   ON v.source = i.source

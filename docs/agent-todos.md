@@ -38,14 +38,20 @@ Confirmed duplicate days (re-runs, no delete-before-insert):
 
 ## Live MotherDuck Check (2026-11-29)
 
-Note: Bronze duplicate cleanup was executed on live `my_db` on 2026-11-29; Silver tables on `my_db` still run pre-branch `master` until the branch is deployed and `make silver-sync` + `make enrich-local` run.
+Post-merge `master` (`silver-sync` + local `make enrich-local` + live `eda_motherduck_raw.ipynb`) warehouse snapshot on `my_db`:
 
-- `bronze.rent_bronze`: cleaned 5 duplicate days via `cleanup_duplicates.py` (`415,311 -> 407,916` rows, `7,395` duplicates removed; includes `2,934` rows from `2026-11-29` crawl); re-verified via `--dry-run` (`duplicate_days=0`, `duplicate_rows_to_remove=0`).
-- `bronze.sale_bronze`: cleaned 5 duplicate days via `cleanup_duplicates.py` (`410,651 -> 404,003` rows, `6,648` duplicates removed; includes `1,046` rows from `2026-11-29` crawl); re-verified via `--dry-run` (`duplicate_days=0`, `duplicate_rows_to_remove=0`).
-- `bronze.listing_details`: table exists via bootstrap, 0 rows.
-- `silver.listing_identity` (41,433 pre-cleanup check) / `silver.listing_versions` (`131,198` rows, `123,811` distinct `dbt_scd_id`s due to legacy `seed_silver_history`) / `silver.listing_current` (4,357 active on `2026-11-28`: 3,351 rent + 1,006 sale) — prod Silver tables still use the pre-branch schema (no `property_type` or `delisted_at` deployed yet; first post-deploy `silver-sync` will `ALTER TABLE ADD COLUMN property_type` and perform a one-time active-catalog version rollover).
-- Pre-deploy `2026-11-28` `silver.listing_current` coverage: Rent coords 37.7%, district 49.5%, `rent_additional` 1.6%, `building_type` 3.2%; Sale coords 21.4%, district 24.8%.
-- `notebooks/eda_motherduck_raw.ipynb`: saved outputs are stale from `2026-07-18` and queries need refreshing + filtering (`property_type`, bounds, `seller_segment` distribution) after post-deploy `silver-sync`.
+- `bronze.rent_bronze`: `407,916` rows / `24,124` distinct listings (`2026-04-04` → `2026-11-29`); cleaned 5 duplicate days via `cleanup_duplicates.py` (`7,395` duplicates removed; `0` remaining).
+- `bronze.sale_bronze`: `404,003` rows / `17,395` distinct listings (`2026-04-04` → `2026-11-29`); cleaned 5 duplicate days via `cleanup_duplicates.py` (`6,648` duplicates removed; `0` remaining).
+- `bronze.listing_details`: `4,737` rows / `4,737` active listings fetched via `make enrich-local` (`rent`: `3,467` `ok` `95.43%`, `146` `http_410`, `20` `http_404`; `sale`: `1,065` `ok` `96.47%`, `35` `http_410`, `4` `http_404`; `0` HTTP 403 blocks).
+- `silver.listing_identity`: `41,519` rows (`3,633` active rent / `20,491` delisted; `1,104` active sale / `16,291` delisted).
+- `silver.listing_versions`: `139,041` rows (legacy `seed_silver_history` rows emit `6,822` `dbt_scd_id` `warn` duplicates).
+- `silver.listing_current`: `4,737` active listings (`3,633` rent + `1,104` sale; `dbt build` `PASS=25 WARN=4 ERROR=0`, including `infer_property_type_from_title` fallback for prior-day upgraded rows).
+- Active `silver.listing_current` coverage (`2026-11-29`):
+  - All active rows: Rent coords `65.02%`, meaningful district `66.14%`, `area_sqm` `76.66%` (`663` of `848` nulls are `room`), `rooms` `85.47%`, `rent_additional` `43.82%`, `building_type` `55.88%`, `seller_segment` (`63.50%` private / `19.57%` professional / `16.93%` unknown). Sale coords `44.11%`, meaningful district `39.13%`, `area_sqm` `100.00%`, `rooms` `64.95%`, `building_type` `94.20%`, `market_type` `94.20%`, `seller_segment` (`68.03%` private / `28.62%` professional / `3.35%` unknown).
+  - **Root causes blocking the global ≥85% coord / ≥80% district gate despite 95–96% detail enrichment**:
+    1. **OLX slug collision spillover**: `/zabierzow/` and `/zielonki/` search seeds resolve on OLX to non-Kraków centroids, pulling `1,005` active rent (`27.66%`) and `732` active sale (`66.30%`) listings ~100–200 km outside Kraków (Opole, Tarnów, Mielec, Rybnik, Gliwice, etc.). Their raw detail coordinates (`95–97%` present) are intentionally NULLed by the Kraków bounding box (`49.5–50.5`, `19.3–20.6`). Within `city = 'Kraków'`, Silver coords are `94.37%` (rent, `n=2,203`) / `96.86%` (sale, `n=191`) and meaningful district is `100.00%` (rent) / `96.86%` (sale).
+    2. **Prior-day staging enrichment gap**: `stg_bronze_listings.sql` joins `bronze.listing_details` only onto `snapshot_date = max_date` (`2026-11-29`), leaving `255` active rent + `6` active sale listings last seen on `2026-11-28` with valid Kraków-bbox detail coords unmerged into `silver.listing_current`.
+- `notebooks/eda_motherduck_raw.ipynb`: refreshed and executed live against `my_db` on `2026-11-29`.
 
 ## Current Baseline
 
@@ -142,6 +148,10 @@ Note: Bronze duplicate cleanup was executed on live `my_db` on 2026-11-29; Silve
 - [ ] Filter in Gold, not Bronze.
 - [x] Reject coords outside the Kraków bbox (`49.5–50.5`, `19.3–20.6`) and `(0,0)`.
 - [x] Soften `listing_current.price_total` from error to warn, or filter null-price rows.
+
+### Geographic scope & enrichment join
+- [ ] Disambiguate OLX `/zabierzow/` and `/zielonki/` search slugs (or constrain Kraków bbox/powiat) to stop ~100–200 km spillover (`Opole`, `Tarnów`, `Mielec`, `Rybnik`).
+- [ ] Join `bronze.listing_details` across the full 2-day `is_active` window in `stg_bronze_listings.sql` (not only `snapshot_date = max_date`) so prior-day active listings pick up local enrichment.
 
 ## P1 — Gold / Analytics
 

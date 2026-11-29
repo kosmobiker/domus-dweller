@@ -10,4 +10,4 @@ Expected notebook themes:
 - municipality and district comparisons
 - listing-level price history
 
-> **Status Note:** Saved outputs in `eda_motherduck_raw.ipynb` are from `2026-07-18` (pre-branch schema, prior to `bronze.listing_details` and `property_type`) and need re-running plus query updates (filtering by `property_type` and sanity bounds, and reporting `seller_segment` value distribution instead of non-null counts) once the updated Silver models are deployed.
+> **Status Note:** Executed live against MotherDuck `my_db` on `2026-11-29` after `make enrich-local` (`4,532` `ok` / `4,737` rows in `bronze.listing_details`) and `make silver-sync`. `eda_motherduck_raw.ipynb` now contains `matplotlib` + `seaborn` charts and stratified, validity-filtered EDA covering inventory (`bronze.*`, `silver.*`), coverage gates + Kraków-scope vs spillover diagnostics, outlier audit, rent/sale market prices, district/municipality medians, `listing_versions` SCD transitions, and `detail_params` enrichment potential.

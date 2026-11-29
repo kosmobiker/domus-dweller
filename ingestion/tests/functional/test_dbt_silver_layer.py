@@ -1529,3 +1529,103 @@ def test_silver_krakow_district_does_not_leak_when_no_subdistrict_matches(tmp_pa
 
     assert rows["krk-generic"] == (None, "Kraków")
     assert rows["krk-with-subdistrict"] == ("Krowodrza", "Kraków")
+
+
+def test_silver_upgraded_table_null_property_type_is_backfilled_in_current(tmp_path):
+    """Pre-upgrade listing_versions rows with NULL property_type stay valid in listing_current."""
+    db_path = str(tmp_path / "test_upgrade_null_prop.duckdb")
+    bootstrap_motherduck(database=db_path, token="local")
+
+    con = duckdb.connect(db_path)
+    con.execute("CREATE SCHEMA IF NOT EXISTS silver;")
+    # Simulate an existing prod silver.listing_versions table before property_type existed
+    con.execute(
+        """
+        CREATE TABLE silver.listing_versions (
+            dbt_scd_id VARCHAR,
+            source VARCHAR,
+            source_listing_id VARCHAR,
+            mode VARCHAR,
+            ingested_at TIMESTAMP,
+            title VARCHAR,
+            price_total DOUBLE,
+            price_per_sqm DOUBLE,
+            currency VARCHAR,
+            rent_additional DOUBLE,
+            rent_additional_currency VARCHAR,
+            area_sqm DOUBLE,
+            rooms DOUBLE,
+            floor VARCHAR,
+            building_type VARCHAR,
+            market_type VARCHAR,
+            seller_segment VARCHAR,
+            seller_name VARCHAR,
+            city VARCHAR,
+            district VARCHAR,
+            location_approx VARCHAR,
+            latitude DOUBLE,
+            longitude DOUBLE,
+            dbt_updated_at TIMESTAMP,
+            dbt_valid_from TIMESTAMP,
+            dbt_valid_to TIMESTAMP
+        );
+        INSERT INTO silver.listing_versions VALUES (
+            'legacy-1', 'olx', 'missed-today', 'rent', TIMESTAMP '2026-11-28 10:00:00',
+            'Mieszkanie 2 pokoje', 3000.0, 60.0, 'PLN', NULL, NULL,
+            50.0, 2.0, '1', NULL, NULL, 'private', NULL,
+            'Kraków', 'Krowodrza', 'Kraków, Krowodrza', 50.075, 19.925,
+            TIMESTAMP '2026-11-28 10:00:00', TIMESTAMP '2026-11-28 10:00:00', NULL
+        );
+        """
+    )
+    _insert_bronze_row(
+        con,
+        "missed-today",
+        "rent",
+        "2026-11-28",
+        _minimal_payload("Mieszkanie 2 pokoje", city="Kraków", district="Krowodrza"),
+    )
+    _insert_bronze_row(
+        con,
+        "present-today-1",
+        "rent",
+        "2026-11-29",
+        _minimal_payload(
+            "Nowe mieszkanie",
+            property_type="flat",
+            city="Kraków",
+            district="Podgórze",
+        ),
+    )
+    _insert_bronze_row(
+        con,
+        "present-today-2",
+        "rent",
+        "2026-11-29",
+        _minimal_payload(
+            "Pokój jednoosobowy",
+            property_type="room",
+            city="Kraków",
+            district="Czyżyny",
+        ),
+    )
+    con.close()
+
+    env = _dbt_env(db_path)
+    cwd = _isolated_transform(tmp_path)
+    _run_dbt_build(cwd, env)
+
+    con = duckdb.connect(db_path)
+    results = {
+        row[0]: row[1]
+        for row in con.execute(
+            "SELECT source_listing_id, property_type FROM silver.listing_current"
+        ).fetchall()
+    }
+    con.close()
+
+    assert results == {
+        "missed-today": "flat",
+        "present-today-1": "flat",
+        "present-today-2": "room",
+    }
