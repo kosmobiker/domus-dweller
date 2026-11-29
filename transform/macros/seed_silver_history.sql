@@ -139,7 +139,7 @@
             FROM filtered_changes
         )
         SELECT 
-            source || '-' || source_listing_id || '-' || mode as dbt_scd_id,
+            md5(source || '-' || source_listing_id || '-' || mode || '-' || CAST(ingested_at AS VARCHAR)) as dbt_scd_id,
             source,
             source_listing_id,
             mode,

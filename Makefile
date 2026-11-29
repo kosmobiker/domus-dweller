@@ -1,4 +1,4 @@
-.PHONY: lint test data verify daily-olx-rent daily-olx-sale daily-olx daily-olx-parse daily-olx-enrich daily-olx-sink-motherduck motherduck-bootstrap silver-sync
+.PHONY: lint test data verify daily-olx-rent daily-olx-sale daily-olx daily-olx-parse daily-olx-enrich daily-olx-sink-motherduck motherduck-bootstrap silver-sync enrich-local
 
 COV_MIN := 90
 UA := Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36
@@ -28,6 +28,7 @@ WORKERS ?= 4
 # Detail-page workers share one global request rate (--pause-ms), so raising this
 # hides latency without making the crawl more aggressive.
 ENRICH_WORKERS ?= 8
+STALE_DAYS ?= 14
 
 daily-olx-rent:
 	uv run python -m domus_dweller.sources.olx.orchestrator --mode rent --date "$(DATE)" --pages "$(PAGES)" --cities "$(CITIES)" --workers "$(WORKERS)"
@@ -74,3 +75,19 @@ motherduck-bootstrap:
 
 silver-sync:
 	cd transform && uv run dbt deps && uv run dbt build --target prod
+
+enrich-local:
+	uv run python -m domus_dweller.sources.olx.enrich \
+		--from-db \
+		--mode rent \
+		--only-new \
+		--stale-days "$(STALE_DAYS)" \
+		--workers "$(ENRICH_WORKERS)" \
+		--database "$(MD_DATABASE)"
+	uv run python -m domus_dweller.sources.olx.enrich \
+		--from-db \
+		--mode sale \
+		--only-new \
+		--stale-days "$(STALE_DAYS)" \
+		--workers "$(ENRICH_WORKERS)" \
+		--database "$(MD_DATABASE)"

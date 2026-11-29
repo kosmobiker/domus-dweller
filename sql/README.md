@@ -1,9 +1,5 @@
 # sql
 
-SQL files for:
+Placeholder directory for standalone SQL scripts (ad-hoc queries, manual backfills, or migrations).
 
-- schema creation
-- migrations
-- materialized views
-- aggregation queries
-- notebook-friendly analysis queries
+Currently, Bronze DDL lives in `ingestion/src/domus_dweller/sinks/motherduck_bootstrap.py`, and Silver SQL models/snapshots live in `transform/`.

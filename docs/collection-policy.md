@@ -30,6 +30,22 @@ Do not design the system around:
 - anti-bot bypassing
 - hidden or undocumented endpoints as the primary ingestion contract
 
+### Known tension (open, unresolved)
+
+The current implementation uses `curl_cffi` browser TLS impersonation to get past
+CloudFront 403 blocks on search and detail pages. That is close to the "anti-bot
+bypassing" line this policy rules out, and it must be reconciled explicitly before
+scaling or publishing. Options:
+
+1. Treat TLS impersonation as "presenting as a normal browser" and state that
+   explicitly as allowed.
+2. Switch to the official OLX API (`https://developer.olx.pl/en`) as the primary source
+   and keep HTML fetching as a fallback.
+3. Keep the current approach for personal analytics only, and document that the project
+   will not be published or used commercially.
+
+This is tracked in `docs/open-questions.md`.
+
 ## Source Notes
 
 ### OLX

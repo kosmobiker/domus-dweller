@@ -20,7 +20,7 @@ Build a personal housing analytics platform for Krakow and nearby suburbs with:
 - Storage: MotherDuck (DuckDB) for Bronze and Silver layers.
 - Local artifacts: JSON snapshots under `data/parsed/`
 - Scheduled jobs: GitHub Actions cron
-- Scraping libs: `httpx`, `selectolax`
+- Scraping libs: `curl_cffi`, `selectolax`, `httpx` (legacy direct ingest)
 - Data access: SQL-first via DuckDB Python API
 - Geospatial index: Python `h3`
 - Analysis: Jupyter + SQL + Pandas
@@ -48,7 +48,18 @@ Each source adapter is isolated and returns a common intermediate object.
 
 This layer persists parsed facts exactly as observed. Orchestrated via GitHub Actions and the `sink` job.
 - **Engine:** MotherDuck.
-- **Tables:** `bronze.rent_bronze`, `bronze.sale_bronze`.
+- **Tables:** `bronze.rent_bronze`, `bronze.sale_bronze`, `bronze.listing_details`.
+
+`rent_bronze` / `sale_bronze` hold search-page facts. `load_rows_to_motherduck` keeps each sink run idempotent per `(source, snapshot_date)` by deleting that day's rows for each source in the batch before inserting inside a `BEGIN TRANSACTION` / `COMMIT` block (`ROLLBACK` on failure). Historical 5-day duplicates were cleaned in live `my_db` on 2026-11-29 via `cleanup_duplicates.py` (`0` duplicates remaining).
+
+`listing_details` is an append-only detail-page store, separate from the search fact tables:
+- `(source, source_listing_id, mode, detail_json, fetched_at, fetch_status)`
+- populated by `enrich.py` when `--database` is passed: local `make enrich-local` queries active listings directly from MotherDuck (`--from-db --only-new --stale-days 14`) without needing local parsed JSONs, flushes `bronze.listing_details` in batches of `50` (`DETAIL_FLUSH_BATCH_SIZE = 50`) and in `finally:` on mid-run failure, raises DB errors when `--from-db` is active (`raise_on_db_error=True`), and keeps `max_consecutive_403=8` as a protective soft-stop circuit breaker; GHA `daily-olx-enrich` runs best-effort on daily JSONs with `continue-on-error: true` and is commonly blocked
+- one row per fetch (monotonic microsecond `fetched_at`); `--only-new` checks `bronze.listing_details` for `fetch_status = 'ok'` (within `--stale-days` when positive) so `http_403` / `http_404` / `http_410` and stale `ok` rows are retried on later runs, and staging selects the latest `ok` row per listing
+- keeps detail facts out of the search-page fact rows and makes retry safe
+
+Why local: OLX detail pages are frequently blocked from GitHub Actions IPs, and the
+zero-cost constraint rules out paid proxies. Search-page ingestion stays in GHA.
 
 ### 3. Silver Layer (Clean + Dedup + SCD)
 
@@ -61,12 +72,13 @@ Responsibilities:
 
 - trim and standardize strings
 - derive price per square meter
-- classify Krakow vs suburb
-- normalize room and area values
-- reject obviously broken records
-- deduplicate repeated observations
-- maintain SCD Type 2 history (`dbt_valid_from`, `dbt_valid_to`) natively via `dbt snapshot`
-- maintain listing identity state (`first_seen_at`, `last_seen_at`, `is_active`) via `dbt` incremental models
+- classify Krakow vs suburb, and avoid leaking generic `'Kraków'` strings into `district` when no sub-district regex matches
+- filter coordinates per pair to the Kraków bbox (`49.5–50.5`, `19.3–20.6`, excluding `(0, 0)`)
+- normalize room, area, and `property_type` values (stamping + historical title backfill)
+- deduplicate repeated same-day observations deterministically in staging (`TRY_CAST(raw_json AS JSON)`)
+- guard snapshot advancement in `stg_bronze_listings` and `listing_identity` via a declarative per-mode `≥60%` trailing 7-day median healthy-snapshot gate (`prior_days < 3` bootstrap grace)
+- maintain SCD Type 2 history (`dbt_valid_from`, `dbt_valid_to`) natively via `dbt snapshot` (`check_cols` covers `property_type`, `price_total`, `rent_additional`, `area_sqm`, `rooms`, `floor`, `district`, `city`, `latitude`, `longitude`, `building_type`, `market_type`, `seller_segment` so post-snapshot enrichments propagate to `listing_current`)
+- maintain listing identity state (`first_seen_at`, `last_seen_at`, `is_active`, `delisted_at`) in `silver.listing_identity`, keeping listings active per `mode` across the last 2 distinct healthy snapshot days (`DENSE_RANK() <= 2`)
 
 ### 4. Gold Layer (Read-Optimized Analytics)
 
@@ -146,15 +158,46 @@ Practical rule for v1:
 
 This avoids paying for geocoding while still making suburb filtering useful.
 
+## Data Quality Gates
+
+The pipeline must measure coverage, not just liveness. Measured on 2026-11-22:
+
+| Field (latest day, active) | Rent | Sale |
+|---|---:|---:|
+| price | 100% | 100% |
+| area | 77.4% | 98.0% |
+| rooms | 40.6% | — |
+| district | 54.0% | 20.9% |
+| coordinates | 41.7% | 13.1% |
+| admin rent | 0.8% | — |
+| building type | 1.1% | — |
+
+Live check on 2026-11-29 (`my_db`, post-cleanup Bronze: `407,916` rent + `404,003` sale rows with `0` duplicate days remaining; Silver still pre-branch `master` with `0` rows in `bronze.listing_details`): pre-deploy 2026-11-28 coverage was Rent coords 37.7%, district 49.5%, `rent_additional` 1.6%, `building_type` 3.2%; Sale coords 21.4%, district 24.8%.
+
+Rules:
+- A successful job does not mean good data. `orchestrator.py` now records per-seed
+  outcomes (`ok`, `empty`, `page_cap`, `wrap`, `fetch_error`) plus `saturation_ratio`
+  into `olx_<mode>_summary.json` and `$GITHUB_STEP_SUMMARY`, and dynamically slices
+  capped `krakow` `sale` seeds by price band; a coverage SLI and null-rate warnings for
+  active-listing detail coverage remain planned.
+- A partial day must not advance the snapshot or delist listings: `stg_bronze_listings`
+  and `listing_identity` now enforce a per-mode `≥60%` trailing 7-day median
+  healthy-snapshot gate (`prior_days < 3` grace), and `listing_identity` guards
+  `is_active` across the last 2 healthy snapshot days and tracks `delisted_at`.
+- `seller_segment` is `COALESCE(..., 'unknown')`. 100% non-null does not mean
+  classified; report the distribution, not the null count.
+- Gold is blocked until coordinates ≥85% and district ≥80% of active listings.
+
 ## Daily Workflow
 
-GitHub Actions should run on a UTC schedule.
+GitHub Actions should run on a UTC schedule (`daily-olx-motherduck.yml`, using `UV_NO_DEV=1` / `uv sync --no-dev`).
 
 Current flow:
 
-1. `daily-olx-parse`: Scrapes OLX to local JSON artifacts.
-2. `daily-olx-sink-motherduck`: Loads JSON artifacts to MotherDuck Bronze.
-3. `silver-sync`: Merges Bronze into Silver (SCD Type 2).
+1. `daily-olx-parse`: Scrapes OLX search pages via `orchestrator.py` (`curl_cffi` + `selectolax`) with per-seed outcomes, Kraków sale price-band slicing, and `$GITHUB_STEP_SUMMARY` reporting; exits non-zero if all seeds fail with `fetch_error` (`timeout-minutes: 90`).
+2. `daily-olx-enrich`: Best-effort detail enrichment in GHA (`continue-on-error: true`, `timeout-minutes: 60`, frequently blocked). Local `make enrich-local --from-db --only-new --stale-days 14` is the reliable path writing `bronze.listing_details`.
+3. `motherduck-bootstrap` + `daily-olx-sink-motherduck`: Ensures Bronze tables (`rent_bronze`, `sale_bronze`, `listing_details`) and loads JSON artifacts transactionally into MotherDuck Bronze (`timeout-minutes: 15`).
+4. `silver-sync`: Runs `dbt deps && dbt build --target prod` (staging, `listing_versions` snapshot, `listing_identity`, `listing_current`, schema tests, and 4 singular `severity='warn'` bounds tests; `timeout-minutes: 20`).
 
 Planned future flow:
 

@@ -1,5 +1,7 @@
 # OLX Ingestion Optimization & Detail-Page Enrichment Plan
 
+> **Historical Design Note:** This plan was written prior to implementation. `orchestrator.py`, `curl_cffi` TLS impersonation, `enrich.py` (`--only-new` against `bronze.listing_details` rather than `silver.listing_identity`), `make daily-olx-enrich`, `make enrich-local`, and Silver detail/snapshot fields have since been implemented with changes documented in [docs/architecture.md](/home/user/domus-dweller/docs/architecture.md) and [docs/agent-todos.md](/home/user/domus-dweller/docs/agent-todos.md).
+
 This document outlines the diagnostic findings, architectural recommendations, and an actionable, step-by-step task checklist to resolve two core issues in the OLX ingestion pipeline:
 1. **Parse job taking too long** (~27–30+ minutes in GitHub Actions).
 2. **Missing listing detail data** (losing critical ad attributes such as administrative rent, building type, floor, furnishing, elevator, pets, parking, and full descriptions).

@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,7 @@ SALE_DETAIL_PARAM_KEYS = {
 }
 
 DEFAULT_WORKERS = 8
+DETAIL_FLUSH_BATCH_SIZE = 50
 
 
 class EnrichmentDatabaseError(RuntimeError):
@@ -87,15 +89,27 @@ class RateLimiter:
             self._sleep(delay)
 
 
-def _build_args() -> argparse.Namespace:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Enrich parsed OLX listing rows by opening each source URL and extracting "
             "detail-page attributes."
         )
     )
-    parser.add_argument("--input", type=Path, required=True, help="Input merged OLX listings JSON.")
-    parser.add_argument("--output", type=Path, required=True, help="Output enriched JSON path.")
+    parser.add_argument(
+        "--input",
+        type=Path,
+        required=False,
+        default=None,
+        help="Input merged OLX listings JSON.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=False,
+        default=None,
+        help="Output enriched JSON path.",
+    )
     parser.add_argument(
         "--save-html-dir",
         type=Path,
@@ -143,6 +157,21 @@ def _build_args() -> argparse.Namespace:
         help="Only fetch detail pages for listings not already present in MotherDuck/DuckDB.",
     )
     parser.add_argument(
+        "--stale-days",
+        type=int,
+        default=None,
+        help=(
+            "Re-fetch `ok` detail rows older than this many days when --only-new is enabled; "
+            "None or <= 0 skips all `ok` rows."
+        ),
+    )
+    parser.add_argument(
+        "--from-db",
+        action="store_true",
+        default=False,
+        help="Load active listings directly from MotherDuck/DuckDB instead of reading --input.",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=DEFAULT_WORKERS,
@@ -153,10 +182,17 @@ def _build_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--database",
-        default="my_db",
-        help="Database to check for existing listings when --only-new is enabled.",
+        default=None,
+        help=(
+            "MotherDuck or local DuckDB database name/path. When provided, detail fetches "
+            "are recorded to bronze.listing_details; --only-new falls back to `my_db` if omitted."
+        ),
     )
-    return parser.parse_args()
+    return parser
+
+
+def _build_args() -> argparse.Namespace:
+    return _build_parser().parse_args()
 
 
 def _status_code_from_exception(exc: BaseException) -> int | None:
@@ -182,7 +218,33 @@ def _fetch_html(url: str, client: Any, *, timeout_sec: float) -> str:
     return response.text
 
 
-def fetch_existing_listing_ids(*, database: str = "my_db", token: str | None = None) -> set[str]:
+def _connect_duckdb(*, database: str | Path = "my_db", token: str | None = None) -> Any:
+    """Open a local DuckDB file or MotherDuck connection."""
+    import os
+
+    import duckdb
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    token = token or os.getenv("MOTHERDUCK_TOKEN")
+    database_str = str(database)
+    is_local_file = (
+        not token
+        or token.lower() == "local"
+        or database_str.endswith((".duckdb", ".db"))
+        or Path(database_str).exists()
+    )
+    if is_local_file:
+        return duckdb.connect(database_str)
+    return duckdb.connect(f"md:{database_str}?token={token}")
+
+
+def fetch_existing_listing_ids(
+    *,
+    database: str | Path = "my_db",
+    token: str | None = None,
+    stale_days: int | None = None,
+) -> set[str]:
     """Retrieve existing source_listing_ids from MotherDuck or local DuckDB.
 
     A missing table is treated as "no known listings yet" (fresh database, before
@@ -191,44 +253,57 @@ def fetch_existing_listing_ids(*, database: str = "my_db", token: str | None = N
     re-crawl of every listing, which is both very slow and a fast route to being
     rate limited.
     """
-    import os
-
-    import duckdb
-    from dotenv import load_dotenv
-
-    load_dotenv()
-    token = token or os.getenv("MOTHERDUCK_TOKEN")
-    is_local_file = (
-        not token
-        or token.lower() == "local"
-        or database.endswith((".duckdb", ".db"))
-        or Path(database).exists()
-    )
-
     try:
-        if is_local_file:
-            con = duckdb.connect(database)
-        else:
-            con = duckdb.connect(f"md:{database}?token={token}")
+        con = _connect_duckdb(database=database, token=token)
     except Exception as exc:
         raise EnrichmentDatabaseError(
-            f"could not connect to database {database!r} for --only-new lookup: {exc}"
+            f"could not connect to database {str(database)!r} for --only-new lookup: {exc}"
         ) from exc
 
     existing_ids: set[str] = set()
     query_errors: list[str] = []
     try:
-        for sql in (
-            "SELECT DISTINCT source_listing_id FROM silver.listing_identity WHERE source = 'olx'",
-            "SELECT DISTINCT source_listing_id FROM bronze.rent_bronze WHERE source = 'olx'",
-            "SELECT DISTINCT source_listing_id FROM bronze.sale_bronze WHERE source = 'olx'",
-        ):
-            try:
+        # If bronze.listing_details exists and has successful fetches, it is the primary
+        # source of truth: only listings that genuinely had details fetched are skipped.
+        has_details_table = False
+        try:
+            con.execute("SELECT 1 FROM bronze.listing_details LIMIT 0")
+            has_details_table = True
+        except Exception:
+            pass
+
+        if has_details_table:
+            if stale_days is not None and stale_days > 0:
+                sql = (
+                    "SELECT source_listing_id FROM bronze.listing_details "
+                    "WHERE source = 'olx' AND fetch_status = 'ok' "
+                    "GROUP BY source_listing_id "
+                    "HAVING MAX(fetched_at) >= "
+                    "(CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - (? * INTERVAL '1 day')"
+                )
+                rows = con.execute(sql, [int(stale_days)]).fetchall()
+            else:
+                sql = (
+                    "SELECT DISTINCT source_listing_id FROM bronze.listing_details "
+                    "WHERE source = 'olx' AND fetch_status = 'ok'"
+                )
                 rows = con.execute(sql).fetchall()
-            except Exception as exc:  # table may not exist yet
-                query_errors.append(f"{sql.split(' FROM ')[1].split()[0]}: {exc}")
-                continue
             existing_ids.update(str(row[0]).strip() for row in rows if row[0])
+        else:
+            for sql in (
+                (
+                    "SELECT DISTINCT source_listing_id FROM silver.listing_identity "
+                    "WHERE source = 'olx'"
+                ),
+                "SELECT DISTINCT source_listing_id FROM bronze.rent_bronze WHERE source = 'olx'",
+                "SELECT DISTINCT source_listing_id FROM bronze.sale_bronze WHERE source = 'olx'",
+            ):
+                try:
+                    rows = con.execute(sql).fetchall()
+                except Exception as exc:  # table may not exist yet
+                    query_errors.append(f"{sql.split(' FROM ')[1].split()[0]}: {exc}")
+                    continue
+                existing_ids.update(str(row[0]).strip() for row in rows if row[0])
     finally:
         con.close()
 
@@ -238,6 +313,183 @@ def fetch_existing_listing_ids(*, database: str = "my_db", token: str | None = N
             + "; ".join(query_errors)
         )
     return existing_ids
+
+
+def fetch_active_listings_from_db(
+    *,
+    mode: str | None = None,
+    database: str | Path = "my_db",
+    token: str | None = None,
+) -> list[dict[str, Any]]:
+    """Load active OLX listings and their latest source_url from MotherDuck or local DuckDB."""
+    if mode in (None, "auto"):
+        target_modes: tuple[str, ...] = ("rent", "sale")
+    elif mode in {"rent", "sale"}:
+        target_modes = (mode,)
+    else:
+        raise ValueError(f"Unsupported mode for fetch_active_listings_from_db: {mode!r}")
+
+    try:
+        con = _connect_duckdb(database=database, token=token)
+    except Exception as exc:
+        raise EnrichmentDatabaseError(
+            f"could not connect to database {str(database)!r} to load active listings: {exc}"
+        ) from exc
+
+    listings: list[dict[str, Any]] = []
+    try:
+        has_silver_identity = False
+        try:
+            con.execute("SELECT 1 FROM silver.listing_identity LIMIT 0")
+            has_silver_identity = True
+        except Exception:
+            pass
+
+        for target_mode in target_modes:
+            bronze_table = f"bronze.{target_mode}_bronze"
+            try:
+                con.execute(f"SELECT 1 FROM {bronze_table} LIMIT 0")
+            except Exception:
+                continue
+
+            if has_silver_identity:
+                sql = f"""
+                    WITH latest_bronze AS (
+                        SELECT
+                            source,
+                            source_listing_id,
+                            source_url
+                        FROM {bronze_table}
+                        WHERE source = 'olx'
+                          AND source_url IS NOT NULL
+                          AND TRIM(source_url) <> ''
+                        QUALIFY ROW_NUMBER() OVER (
+                            PARTITION BY source, source_listing_id
+                            ORDER BY snapshot_date DESC, ingested_at DESC
+                        ) = 1
+                    )
+                    SELECT
+                        i.source,
+                        i.source_listing_id,
+                        b.source_url,
+                        i.mode
+                    FROM silver.listing_identity i
+                    JOIN latest_bronze b
+                        ON i.source = b.source
+                       AND i.source_listing_id = b.source_listing_id
+                    WHERE i.source = 'olx'
+                      AND i.mode = ?
+                      AND i.is_active = TRUE
+                    ORDER BY i.source_listing_id
+                """
+                rows = con.execute(sql, [target_mode]).fetchall()
+            else:
+                sql = f"""
+                    SELECT
+                        source,
+                        source_listing_id,
+                        source_url,
+                        COALESCE(NULLIF(TRIM(mode), ''), ?) AS mode
+                    FROM {bronze_table}
+                    WHERE source = 'olx'
+                      AND snapshot_date = (
+                          SELECT MAX(snapshot_date)
+                          FROM {bronze_table}
+                          WHERE source = 'olx'
+                      )
+                      AND source_url IS NOT NULL
+                      AND TRIM(source_url) <> ''
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY source, source_listing_id
+                        ORDER BY ingested_at DESC
+                    ) = 1
+                    ORDER BY source_listing_id
+                """
+                rows = con.execute(sql, [target_mode]).fetchall()
+
+            for row in rows:
+                listings.append(
+                    {
+                        "source": str(row[0]).strip(),
+                        "source_listing_id": str(row[1]).strip(),
+                        "source_url": str(row[2]).strip(),
+                        "mode": str(row[3]).strip() if row[3] else target_mode,
+                    }
+                )
+    finally:
+        con.close()
+
+    return listings
+
+
+def record_detail_fetches(
+    records: list[dict[str, Any]],
+    *,
+    database: str | Path = "my_db",
+    token: str | None = None,
+    raise_on_error: bool = False,
+) -> None:
+    """Append detail-page fetch outcomes to bronze.listing_details."""
+    if not records:
+        return
+    try:
+        con = _connect_duckdb(database=database, token=token)
+    except Exception as exc:
+        if raise_on_error:
+            print(
+                f"[enrich] ERROR: could not connect to database to record detail fetches: {exc}",
+                file=sys.stderr,
+            )
+            raise
+        print(f"[enrich] Warning: could not connect to database to record detail fetches: {exc}")
+        return
+
+    try:
+        con.execute("CREATE SCHEMA IF NOT EXISTS bronze;")
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS bronze.listing_details (
+                source VARCHAR,
+                source_listing_id VARCHAR,
+                mode VARCHAR,
+                detail_json JSON,
+                fetched_at TIMESTAMP,
+                fetch_status VARCHAR,
+                PRIMARY KEY (source, source_listing_id, fetched_at)
+            );
+        """)
+        rows_to_insert = []
+        for record in records:
+            detail_json = record.get("detail_json")
+            if isinstance(detail_json, (dict, list)):
+                detail_json = json.dumps(detail_json)
+            rows_to_insert.append(
+                (
+                    record["source"],
+                    record["source_listing_id"],
+                    record.get("mode"),
+                    detail_json,
+                    record["fetched_at"],
+                    record["fetch_status"],
+                )
+            )
+        con.executemany(
+            """
+            INSERT INTO bronze.listing_details
+            (source, source_listing_id, mode, detail_json, fetched_at, fetch_status)
+            VALUES (?, ?, ?, ?::JSON, ?, ?)
+            """,
+            rows_to_insert,
+        )
+    except Exception as exc:
+        if raise_on_error:
+            print(
+                f"[enrich] ERROR: failed to record rows in bronze.listing_details: {exc}",
+                file=sys.stderr,
+            )
+            raise
+        print(f"[enrich] Warning: failed to record rows in bronze.listing_details: {exc}")
+    finally:
+        con.close()
 
 
 def _split_detail_params_by_track(
@@ -324,6 +576,9 @@ def enrich_listings(
     max_consecutive_403: int = 8,
     existing_ids: set[str] | None = None,
     workers: int = 1,
+    database: str | Path | None = None,
+    batch_size: int | None = None,
+    raise_on_db_error: bool = False,
 ) -> list[dict[str, Any]]:
     """Fetch detail pages for new listings and merge the extracted fields.
 
@@ -362,7 +617,18 @@ def enrich_listings(
     counters = {"consecutive_403": 0, "unavailable": 0, "fetched": 0}
     errors: list[BaseException] = []
     sessions: list[Any] = []
+    detail_records: list[dict[str, Any]] = []
+    last_fetched_at: datetime | None = None
     thread_local = threading.local()
+
+    def _next_fetched_at_str() -> str:
+        """Return a unique microsecond timestamp string (caller must hold `lock`)."""
+        nonlocal last_fetched_at
+        now = datetime.now(UTC)
+        if last_fetched_at is not None and now <= last_fetched_at:
+            now = last_fetched_at + timedelta(microseconds=1)
+        last_fetched_at = now
+        return now.strftime("%Y-%m-%d %H:%M:%S.%f")
 
     def _client() -> Any:
         """One session per thread; a curl handle is not safe to share."""
@@ -401,8 +667,21 @@ def enrich_listings(
             print(
                 f"[enrich] Skipping detail page for listing due to HTTP {status_code}: {source_url}"
             )
+            listing_mode = _infer_mode(listing=listing, default_mode=default_mode)
+            source_name = str(listing.get("source") or "olx").strip() or "olx"
             with lock:
                 counters["unavailable"] += 1
+                if source_listing_id:
+                    detail_records.append(
+                        {
+                            "source": source_name,
+                            "source_listing_id": source_listing_id,
+                            "mode": listing_mode,
+                            "detail_json": None,
+                            "fetched_at": _next_fetched_at_str(),
+                            "fetch_status": f"http_{status_code}",
+                        }
+                    )
                 if status_code == 403:
                     counters["consecutive_403"] += 1
                     threshold_reached = (
@@ -432,22 +711,72 @@ def enrich_listings(
         detail_fields = parse_detail_page(raw_html)
         listing_mode = _infer_mode(listing=listing, default_mode=default_mode)
         results[index] = _merge_listing_with_details(listing, detail_fields, mode=listing_mode)
+        source_name = str(listing.get("source") or "olx").strip() or "olx"
+        if source_listing_id:
+            with lock:
+                detail_records.append(
+                    {
+                        "source": source_name,
+                        "source_listing_id": source_listing_id,
+                        "mode": listing_mode,
+                        "detail_json": json.dumps(detail_fields),
+                        "fetched_at": _next_fetched_at_str(),
+                        "fetch_status": "ok",
+                    }
+                )
+
+    effective_batch_size = max(1, DETAIL_FLUSH_BATCH_SIZE if batch_size is None else batch_size)
+    batch_flush_error: BaseException | None = None
+
+    def _flush_detail_records(*, min_size: int = 1, suppress_if_errors: bool = False) -> None:
+        if not database:
+            return
+        with lock:
+            if len(detail_records) < min_size:
+                return
+            batch = list(detail_records)
+            detail_records.clear()
+        try:
+            record_detail_fetches(batch, database=database, raise_on_error=raise_on_db_error)
+        except Exception as flush_exc:
+            with lock:
+                has_prior_error = bool(errors) or batch_flush_error is not None
+            if suppress_if_errors and has_prior_error:
+                print(
+                    "[enrich] Warning: failed to flush detail records after prior error: "
+                    f"{flush_exc}",
+                    file=sys.stderr,
+                )
+                return
+            raise
 
     if pending:
         try:
             with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
                 futures = [executor.submit(_fetch, index) for index in pending]
-                for future in as_completed(futures):
-                    exc = future.exception()
-                    if exc is not None:
-                        stop_event.set()
-                        with lock:
-                            if not errors:
-                                errors.append(exc)
+                try:
+                    for future in as_completed(futures):
+                        exc = future.exception()
+                        if exc is not None:
+                            stop_event.set()
+                            with lock:
+                                if not errors:
+                                    errors.append(exc)
+                        elif database:
+                            _flush_detail_records(
+                                min_size=effective_batch_size,
+                                suppress_if_errors=True,
+                            )
+                except BaseException as exc:
+                    batch_flush_error = exc
+                    stop_event.set()
+                    raise
         finally:
             for client in sessions:
                 with contextlib.suppress(Exception):
                     client.close()
+            if database:
+                _flush_detail_records(min_size=1, suppress_if_errors=True)
 
     if skipped_existing > 0:
         print(f"[enrich] Skipped {skipped_existing} existing listings (only-new delta enrichment).")
@@ -479,20 +808,46 @@ def _read_listing_rows(input_path: Path) -> list[dict[str, Any]]:
 
 
 def main() -> None:
-    args = _build_args()
-    if not args.input.exists():
-        print(f"[enrich] Input file {args.input} does not exist. Skipping enrichment.")
-        return
-    rows = _read_listing_rows(args.input)
-    if not rows:
-        print(f"[enrich] No listings found in {args.input}. Skipping enrichment.")
-        return
+    parser = _build_parser()
+    args = parser.parse_args()
+    if not args.from_db and args.input is None:
+        parser.error("Either --input or --from-db must be provided.")
+    if args.from_db and args.input is not None:
+        parser.error("--input cannot be used with --from-db.")
+    if not args.from_db and args.output is None:
+        parser.error("--output is required when --input is used.")
+
     mode = None if args.mode == "auto" else args.mode
+    if args.from_db:
+        db_target = args.database or "my_db"
+        try:
+            rows = fetch_active_listings_from_db(mode=mode, database=db_target)
+        except EnrichmentDatabaseError as exc:
+            print(f"[enrich] ERROR: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+        if not rows:
+            print(f"[enrich] No active listings in database {db_target}. Skipping enrichment.")
+            return
+        record_database: str | None = db_target
+    else:
+        assert args.input is not None
+        if not args.input.exists():
+            print(f"[enrich] Input file {args.input} does not exist. Skipping enrichment.")
+            return
+        rows = _read_listing_rows(args.input)
+        if not rows:
+            print(f"[enrich] No listings found in {args.input}. Skipping enrichment.")
+            return
+        record_database = args.database
 
     existing_ids: set[str] | None = None
     if args.only_new:
+        lookup_database = args.database or "my_db"
+        lookup_kwargs: dict[str, Any] = {"database": lookup_database}
+        if args.stale_days is not None:
+            lookup_kwargs["stale_days"] = args.stale_days
         try:
-            existing_ids = fetch_existing_listing_ids(database=args.database)
+            existing_ids = fetch_existing_listing_ids(**lookup_kwargs)
         except EnrichmentDatabaseError as exc:
             print(f"[enrich] ERROR: {exc}", file=sys.stderr)
             print(
@@ -502,24 +857,33 @@ def main() -> None:
             )
             raise SystemExit(2) from exc
         print(
-            f"[enrich] Found {len(existing_ids)} existing listing IDs in database {args.database}"
+            f"[enrich] Found {len(existing_ids)} existing listing IDs in database {lookup_database}"
         )
 
-    enriched_rows = enrich_listings(
-        rows,
-        save_html_dir=args.save_html_dir,
-        pause_ms=args.pause_ms,
-        timeout_sec=args.timeout_sec,
-        default_mode=mode,
-        max_consecutive_403=args.max_consecutive_403,
-        existing_ids=existing_ids,
-        workers=args.workers,
-    )
-    write_json_atomic(args.output, enriched_rows)
-    print(
-        f"Wrote {len(enriched_rows)} enriched OLX listings to {args.output} "
-        f"(input rows: {len(rows)})."
-    )
+    try:
+        enriched_rows = enrich_listings(
+            rows,
+            save_html_dir=args.save_html_dir,
+            pause_ms=args.pause_ms,
+            timeout_sec=args.timeout_sec,
+            default_mode=mode,
+            max_consecutive_403=args.max_consecutive_403,
+            existing_ids=existing_ids,
+            workers=args.workers,
+            database=record_database,
+            raise_on_db_error=args.from_db,
+        )
+    except Exception as exc:
+        if args.from_db:
+            print(f"[enrich] ERROR: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+        raise
+    if args.output is not None:
+        write_json_atomic(args.output, enriched_rows)
+        print(
+            f"Wrote {len(enriched_rows)} enriched OLX listings to {args.output} "
+            f"(input rows: {len(rows)})."
+        )
 
 
 if __name__ == "__main__":

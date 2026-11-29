@@ -15,34 +15,43 @@ No dedup and no SCD in ingestion. Those belong to Silver.
 - Python 3.14
 - `uv` for env/deps
 - `ruff` for linting
-- `curl` (Makefile fetch) + `selectolax` for HTML parsing
+- `orchestrator.py` (`curl_cffi` browser TLS impersonation + `selectolax` HTML parsing)
 - `httpx` available for direct ingestion mode
-- MotherDuck (DuckDB) for Bronze storage (`bronze.rent_bronze`, `bronze.sale_bronze`)
+- MotherDuck (DuckDB) for Bronze storage (`bronze.rent_bronze`, `bronze.sale_bronze`, `bronze.listing_details`)
 - GitHub Actions for daily scheduling
 
 ## Daily Job Shape
 
-Three jobs in GitHub Actions (`daily-olx-motherduck.yml`):
+Three jobs in GitHub Actions (`daily-olx-motherduck.yml`, using `UV_NO_DEV: "1"` / `uv sync --no-dev`):
 
-1. `parse` job:
-   - run `make daily-olx-parse`
+1. `parse` job (`timeout-minutes: 90`):
+   - run `make daily-olx-parse` (with Kraków sale price-band slicing, per-seed outcomes, and non-zero exit if all seeds fail)
+   - run `make daily-olx-enrich` (best-effort `continue-on-error: true`, `timeout-minutes: 60`; frequently blocked from GHA IPs)
+   - write crawl & saturation summary to `$GITHUB_STEP_SUMMARY`
    - upload parsed artifacts for the same snapshot date
 
-2. `sink` job (depends on `parse`):
+2. `sink` job (`timeout-minutes: 15`, depends on `parse`):
    - download artifacts
    - run `make motherduck-bootstrap`
    - run `make daily-olx-sink-motherduck` (with retries)
 
-3. `silver` job (depends on `parse` + `sink`):
-   - run `make silver-sync` (dbt deps + dbt build)
-   - run `dbt test` to verify Silver integrity
+3. `silver` job (`timeout-minutes: 20`, depends on `parse` + `sink`):
+   - run `make silver-sync` (`dbt deps && dbt build --target prod`, executing models, snapshots, and tests)
+
+Reliable detail-page enrichment runs locally via `make enrich-local` (`--from-db --only-new --stale-days 14`) against `bronze.listing_details`; it is not part of the GHA critical path.
+
+## Current Status (2026-11-29)
+
+Phase 1 search ingestion and Silver sync are stable. On 2026-11-29, `cleanup_duplicates.py` removed all historical Bronze duplicates in `my_db` (`rent_bronze`: `415,311 -> 407,916`; `sale_bronze`: `410,651 -> 404,003`; `0` duplicate days remaining on `--dry-run`, including `2026-11-29` crawl rows: `2,934` rent / `1,046` sale). The current branch also implements `bronze.listing_details`, `make enrich-local --from-db --stale-days 14`, `property_type` stamping/backfill, per-seed outcome & Kraków sale price-band slicing, the `≥60%` partial-day Silver gate, expanded snapshot `check_cols`, and singular `severity='warn'` dbt bounds tests. However, prod `my_db` still awaits branch deployment and local enrichment backfill (`bronze.listing_details` has 0 rows as of 2026-11-29; pre-deploy 2026-11-28 `silver.listing_current` coverage was rent coords 37.7% / district 49.5% / `rent_additional` 1.6% / `building_type` 3.2%, sale coords 21.4% / district 24.8%). Coverage gates remain blocked until the branch is deployed and local enrichment runs.
 
 ## Local Commands
 
 ```bash
 make daily-olx-parse DATE=2026-04-04 PAGES=30
+make enrich-local MD_DATABASE=my_db STALE_DAYS=14
 make motherduck-bootstrap MD_DATABASE=my_db
 make daily-olx-sink-motherduck DATE=2026-04-04 MD_DATABASE=my_db
+uv run python -m domus_dweller.sinks.cleanup_duplicates --database my_db --dry-run
 ```
 
 Direct one-step ingestion is also available via the Python module (no Make target):

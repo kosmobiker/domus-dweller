@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +25,7 @@ def _build_args() -> argparse.Namespace:
     parser.add_argument(
         "--date",
         default=None,
-        help="Snapshot date in YYYY-MM-DD. Defaults to today.",
+        help="Snapshot date in YYYY-MM-DD. Defaults to UTC today.",
     )
     parser.add_argument(
         "--input-rent",
@@ -103,7 +103,7 @@ def _sink_mode(
 
 def main() -> None:
     args = _build_args()
-    snapshot_date = date.fromisoformat(args.date) if args.date else date.today()
+    snapshot_date = date.fromisoformat(args.date) if args.date else datetime.now(UTC).date()
     modes = ["rent", "sale"] if args.mode == "both" else [args.mode]
     input_paths: dict[str, Path] = {}
     for mode in modes:
