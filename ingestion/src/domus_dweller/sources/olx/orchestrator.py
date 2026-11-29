@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
-from datetime import date
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlencode
 
 from curl_cffi import requests as curl_requests
 
@@ -28,6 +31,29 @@ DEFAULT_RENT_PROPERTIES = ["mieszkania", "domy", "pokoje"]
 DEFAULT_SALE_PROPERTIES = ["mieszkania", "domy"]
 OLX_BASE_URL = "https://www.olx.pl/nieruchomosci"
 
+DEFAULT_SALE_PRICE_BANDS: tuple[tuple[int | None, int | None], ...] = (
+    (None, 350_000),
+    (350_000, 550_000),
+    (550_000, 800_000),
+    (800_000, 1_200_000),
+    (1_200_000, None),
+)
+
+# Source category slugs are mapped to canonical values at ingest. The seed path is
+# the only place the category is known: detail URLs keep only the `CID` token, so
+# losing it at this point makes flats, houses, and rooms indistinguishable.
+PROPERTY_TYPE_CANONICAL = {
+    "mieszkania": "flat",
+    "domy": "house",
+    "pokoje": "room",
+}
+
+
+def canonical_property_type(source_property_type: str | None) -> str:
+    if not isinstance(source_property_type, str):
+        return "unknown"
+    return PROPERTY_TYPE_CANONICAL.get(source_property_type.strip().casefold(), "unknown")
+
 
 @dataclass(frozen=True)
 class Seed:
@@ -38,13 +64,32 @@ class Seed:
     base_url: str
 
 
+@dataclass(frozen=True)
+class SeedOutcome:
+    """Outcome and coverage metrics for a single crawled seed."""
+
+    seed_name: str
+    mode: str
+    city: str
+    property_type: str
+    outcome: str
+    pages_fetched: int
+    unique_listings: int
+    error_message: str | None = None
+
+
 @dataclass
 class CrawlSummary:
+    """Aggregate run metrics and per-seed outcomes for one crawl mode."""
+
     mode: str
     seeds_processed: int
     pages_fetched: int
     total_unique_listings: int
     duration_seconds: float
+    seed_outcomes: list[SeedOutcome] = field(default_factory=list)
+    capped_seeds: int = 0
+    saturation_ratio: float = 0.0
 
 
 def build_seeds(
@@ -78,6 +123,40 @@ def build_seeds(
                 )
             )
     return seeds
+
+
+def build_price_band_seeds(
+    seed: Seed,
+    price_bands: Sequence[tuple[int | None, int | None]] = DEFAULT_SALE_PRICE_BANDS,
+) -> list[Seed]:
+    """Expand a saturated seed into price-bounded sub-seeds for deeper pagination."""
+    band_seeds: list[Seed] = []
+    for low, high in price_bands:
+        params: dict[str, int] = {}
+        if low is not None:
+            params["search[filter_float_price:from]"] = low
+        if high is not None:
+            params["search[filter_float_price:to]"] = high
+
+        query = urlencode(params)
+        if query:
+            sep = "&" if "?" in seed.base_url else "?"
+            band_url = f"{seed.base_url}{sep}{query}"
+        else:
+            band_url = seed.base_url
+
+        low_label = 0 if low is None else low
+        high_label = "plus" if high is None else high
+        band_seeds.append(
+            Seed(
+                mode=seed.mode,
+                city=seed.city,
+                property_type=seed.property_type,
+                seed_name=f"{seed.seed_name}_p_{low_label}_{high_label}",
+                base_url=band_url,
+            )
+        )
+    return band_seeds
 
 
 def fetch_page(
@@ -123,6 +202,18 @@ def fetch_page(
     raise RuntimeError(f"Failed to fetch {url} after {max_retries} attempts")
 
 
+def _stamp_property_type(listings: list[dict], source_property_type: str) -> None:
+    """Stamp the seed's category on every parsed row, in place.
+
+    The category is only available from the seed URL, so it must be attached
+    before the rows are merged into the date's JSON artifact.
+    """
+    canonical = canonical_property_type(source_property_type)
+    for listing in listings:
+        listing["property_type"] = canonical
+        listing["property_type_source"] = source_property_type
+
+
 def _crawl_seed(
     seed: Seed,
     *,
@@ -130,11 +221,11 @@ def _crawl_seed(
     raw_dir: Path,
     parsed_dir: Path,
     session: curl_requests.Session | None = None,
-) -> tuple[int, int, list[Path]]:
+) -> tuple[int, int, list[Path], SeedOutcome]:
     """Crawl a single seed sequentially up to max_pages.
 
-    Returns (pages_fetched, total_items_extracted, parsed_files_written). The
-    written paths are returned so the merge step only reads files produced by
+    Returns (pages_fetched, total_items_extracted, parsed_files_written, seed_outcome).
+    The written paths are returned so the merge step only reads files produced by
     this run; globbing the date directory would re-merge page files left behind
     by an earlier attempt for the same date.
     """
@@ -142,11 +233,14 @@ def _crawl_seed(
     pages_fetched = 0
     total_items = 0
     written_paths: list[Path] = []
+    outcome = "ok"
+    error_message: str | None = None
 
     print(f"[OLX {seed.mode}] Seed {seed.seed_name}")
 
     for page in range(1, max_pages + 1):
-        url = f"{seed.base_url}?page={page}"
+        sep = "&" if "?" in seed.base_url else "?"
+        url = f"{seed.base_url}{sep}page={page}"
         raw_path = raw_dir / f"olx_{seed.mode}_{seed.seed_name}_page_{page}.html"
         parsed_path = parsed_dir / f"olx_{seed.mode}_{seed.seed_name}_page_{page}.json"
 
@@ -162,11 +256,14 @@ def _crawl_seed(
             )
             if raw_path.exists():
                 raw_path.unlink()
+            outcome = "fetch_error"
+            error_message = str(exc)
             break
 
         pages_fetched += 1
         print(f"[OLX {seed.mode}] Parse {seed.seed_name} page {page}/{max_pages}")
         listings = parse_search_results(html)
+        _stamp_property_type(listings, seed.property_type)
 
         if not listings:
             print(
@@ -175,10 +272,11 @@ def _crawl_seed(
             )
             if raw_path.exists():
                 raw_path.unlink()
+            outcome = "empty" if page == 1 else "ok"
             break
 
         # Check for pagination loop / wrapping (e.g. OLX repeating earlier pages)
-        page_ids = [str(item.get("source_listing_id", "")).strip() for item in listings]
+        page_ids = [str(item.get("source_listing_id") or "").strip() for item in listings]
         page_ids = [pid for pid in page_ids if pid]
 
         if page > 1 and page_ids:
@@ -192,6 +290,7 @@ def _crawl_seed(
                 )
                 if raw_path.exists():
                     raw_path.unlink()
+                outcome = "wrap"
                 break
 
         seen_ids.update(page_ids)
@@ -203,8 +302,89 @@ def _crawl_seed(
         written_paths.append(parsed_path)
         total_items += len(listings)
         print(f"Wrote {len(listings)} parsed listings to {parsed_path}")
+    else:
+        if max_pages > 0:
+            outcome = "page_cap"
 
-    return pages_fetched, total_items, written_paths
+    seed_outcome = SeedOutcome(
+        seed_name=seed.seed_name,
+        mode=seed.mode,
+        city=seed.city,
+        property_type=seed.property_type,
+        outcome=outcome,
+        pages_fetched=pages_fetched,
+        unique_listings=len(seen_ids),
+        error_message=error_message,
+    )
+    return pages_fetched, total_items, written_paths, seed_outcome
+
+
+def _crawl_seeds(
+    seeds: list[Seed],
+    *,
+    max_pages: int,
+    workers: int,
+    raw_dir: Path,
+    parsed_dir: Path,
+) -> tuple[int, list[Path], list[SeedOutcome]]:
+    """Crawl a batch of seeds sequentially or concurrently, preserving seed order."""
+    total_pages_fetched = 0
+    written_paths: list[Path] = []
+    ordered_outcomes: list[SeedOutcome | None] = [None] * len(seeds)
+
+    if workers <= 1:
+        with curl_requests.Session(impersonate="chrome120") as session:
+            for idx, seed in enumerate(seeds):
+                pages, _, paths, outcome = _crawl_seed(
+                    seed,
+                    max_pages=max_pages,
+                    raw_dir=raw_dir,
+                    parsed_dir=parsed_dir,
+                    session=session,
+                )
+                total_pages_fetched += pages
+                written_paths.extend(paths)
+                ordered_outcomes[idx] = outcome
+    else:
+
+        def _worker_task(seed: Seed) -> tuple[int, list[Path], SeedOutcome]:
+            with curl_requests.Session(impersonate="chrome120") as session:
+                pages, _, paths, outcome = _crawl_seed(
+                    seed,
+                    max_pages=max_pages,
+                    raw_dir=raw_dir,
+                    parsed_dir=parsed_dir,
+                    session=session,
+                )
+                return pages, paths, outcome
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_idx = {
+                executor.submit(_worker_task, seed): idx for idx, seed in enumerate(seeds)
+            }
+            for future in as_completed(future_to_idx):
+                idx = future_to_idx[future]
+                seed = seeds[idx]
+                try:
+                    pages, paths, outcome = future.result()
+                    total_pages_fetched += pages
+                    written_paths.extend(paths)
+                    ordered_outcomes[idx] = outcome
+                except Exception as exc:
+                    print(f"[OLX {seed.mode}] Worker failed for seed {seed.seed_name}: {exc}")
+                    ordered_outcomes[idx] = SeedOutcome(
+                        seed_name=seed.seed_name,
+                        mode=seed.mode,
+                        city=seed.city,
+                        property_type=seed.property_type,
+                        outcome="fetch_error",
+                        pages_fetched=0,
+                        unique_listings=0,
+                        error_message=str(exc),
+                    )
+
+    seed_outcomes = [o for o in ordered_outcomes if o is not None]
+    return total_pages_fetched, written_paths, seed_outcomes
 
 
 def run_crawl(
@@ -217,7 +397,9 @@ def run_crawl(
     raw_dir: Path,
     parsed_dir: Path,
     snapshot_date: str,
+    slice_on_cap: bool | None = None,
 ) -> CrawlSummary:
+    """Crawl OLX search seeds for a mode, slice saturated Krakow sale seeds, and write outputs."""
     start_time = time.monotonic()
     raw_dir.mkdir(parents=True, exist_ok=True)
     parsed_dir.mkdir(parents=True, exist_ok=True)
@@ -228,48 +410,41 @@ def run_crawl(
         f"(pages={max_pages}, cities={len(cities)}, seeds={len(seeds)}, workers={workers})"
     )
 
-    total_pages_fetched = 0
-    written_paths: list[Path] = []
+    total_pages_fetched, written_paths, seed_outcomes = _crawl_seeds(
+        seeds,
+        max_pages=max_pages,
+        workers=workers,
+        raw_dir=raw_dir,
+        parsed_dir=parsed_dir,
+    )
 
-    if workers <= 1:
-        with curl_requests.Session(impersonate="chrome120") as session:
-            for seed in seeds:
-                pages, _, paths = _crawl_seed(
-                    seed,
-                    max_pages=max_pages,
-                    raw_dir=raw_dir,
-                    parsed_dir=parsed_dir,
-                    session=session,
-                )
-                total_pages_fetched += pages
-                written_paths.extend(paths)
-    else:
-
-        def _worker_task(seed: Seed) -> tuple[int, list[Path]]:
-            with curl_requests.Session(impersonate="chrome120") as session:
-                pages, _, paths = _crawl_seed(
-                    seed,
-                    max_pages=max_pages,
-                    raw_dir=raw_dir,
-                    parsed_dir=parsed_dir,
-                    session=session,
-                )
-                return pages, paths
-
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            future_to_seed = {executor.submit(_worker_task, seed): seed for seed in seeds}
-            for future in as_completed(future_to_seed):
-                try:
-                    pages, paths = future.result()
-                    total_pages_fetched += pages
-                    written_paths.extend(paths)
-                except Exception as exc:
-                    seed = future_to_seed[future]
-                    print(f"[OLX {mode}] Worker failed for seed {seed.seed_name}: {exc}")
+    should_slice = slice_on_cap if slice_on_cap is not None else max_pages >= 20
+    if should_slice:
+        slice_seeds: list[Seed] = []
+        triggered_seeds: list[str] = []
+        for seed, outcome in zip(seeds, seed_outcomes, strict=True):
+            if seed.mode == "sale" and seed.city == "krakow" and outcome.outcome == "page_cap":
+                triggered_seeds.append(seed.seed_name)
+                slice_seeds.extend(build_price_band_seeds(seed))
+        if slice_seeds:
+            print(
+                f"[OLX {mode}] Slicing saturated Krakow sale seeds "
+                f"({', '.join(triggered_seeds)}) into {len(slice_seeds)} price-band seeds"
+            )
+            slice_pages, slice_paths, slice_outcomes = _crawl_seeds(
+                slice_seeds,
+                max_pages=max_pages,
+                workers=workers,
+                raw_dir=raw_dir,
+                parsed_dir=parsed_dir,
+            )
+            total_pages_fetched += slice_pages
+            written_paths.extend(slice_paths)
+            seed_outcomes.extend(slice_outcomes)
 
     print(f"[OLX {mode}] Merge search pages")
     all_rows: list[dict] = []
-    for file_path in sorted(written_paths):
+    for file_path in sorted(set(written_paths)):
         try:
             payload = json.loads(file_path.read_text(encoding="utf-8"))
             if isinstance(payload, list):
@@ -284,13 +459,23 @@ def run_crawl(
     print(f"Finished OLX {mode} run for {snapshot_date}")
 
     duration = time.monotonic() - start_time
-    return CrawlSummary(
+    seeds_processed = len(seed_outcomes)
+    capped_seeds = sum(1 for o in seed_outcomes if o.outcome == "page_cap")
+    saturation_ratio = (capped_seeds / seeds_processed) if seeds_processed > 0 else 0.0
+
+    summary = CrawlSummary(
         mode=mode,
-        seeds_processed=len(seeds),
+        seeds_processed=seeds_processed,
         pages_fetched=total_pages_fetched,
         total_unique_listings=len(merged),
         duration_seconds=duration,
+        seed_outcomes=seed_outcomes,
+        capped_seeds=capped_seeds,
+        saturation_ratio=saturation_ratio,
     )
+    summary_output = parsed_dir / f"olx_{mode}_summary.json"
+    write_json_atomic(summary_output, asdict(summary))
+    return summary
 
 
 def _parse_args() -> argparse.Namespace:
@@ -345,7 +530,7 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
-    snapshot_date = args.date or date.today().isoformat()
+    snapshot_date = args.date or datetime.now(UTC).date().isoformat()
 
     if args.cities:
         # Support space or comma separation
@@ -376,9 +561,31 @@ def main() -> None:
     for s in summaries:
         print(
             f"Mode: {s.mode:<5} | Seeds: {s.seeds_processed} | Pages: {s.pages_fetched} | "
-            f"Listings: {s.total_unique_listings} | Time: {s.duration_seconds:.1f}s"
+            f"Listings: {s.total_unique_listings} | "
+            f"Saturation: {s.capped_seeds}/{s.seeds_processed} ({s.saturation_ratio:.1%}) | "
+            f"Time: {s.duration_seconds:.1f}s"
         )
+        for o in s.seed_outcomes:
+            flag = " [WARN]" if o.outcome in {"page_cap", "fetch_error"} else ""
+            err = f" | error={o.error_message}" if o.error_message else ""
+            print(
+                f"  - {o.seed_name}: outcome={o.outcome}{flag} | "
+                f"pages={o.pages_fetched} | unique_listings={o.unique_listings}{err}"
+            )
     print("===================================================\n")
+
+    failed_modes = [
+        s.mode
+        for s in summaries
+        if s.seed_outcomes and all(o.outcome == "fetch_error" for o in s.seed_outcomes)
+    ]
+    if failed_modes:
+        modes_str = ", ".join(failed_modes)
+        print(
+            f"[ERROR] All seeds failed with fetch_error for mode(s): {modes_str}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

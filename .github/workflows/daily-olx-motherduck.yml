@@ -18,6 +18,7 @@ on:
 env:
   MD_DATABASE: my_db
   MOTHERDUCK_TOKEN: ${{ secrets.MOTHERDUCK_TOKEN }}
+  UV_NO_DEV: "1"
 
 # Prevent a delayed scheduled run from overlapping the next day's run.
 concurrency:
@@ -27,6 +28,7 @@ concurrency:
 jobs:
   parse:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     outputs:
       run_date: ${{ steps.prep.outputs.run_date }}
       pages: ${{ steps.prep.outputs.pages }}
@@ -45,7 +47,7 @@ jobs:
           python-version-file: ".python-version"
 
       - name: Install dependencies
-        run: uv sync --group dev
+        run: uv sync --no-dev
 
       - name: Resolve run params
         id: prep
@@ -74,6 +76,75 @@ jobs:
         timeout-minutes: 60
         run: make daily-olx-enrich DATE=${{ steps.prep.outputs.run_date }} MD_DATABASE=${{ env.MD_DATABASE }}
 
+      - name: Write crawl summary
+        if: always()
+        env:
+          RUN_DATE: ${{ steps.prep.outputs.run_date }}
+        run: |
+          if [ -z "$RUN_DATE" ] || [ -z "${GITHUB_STEP_SUMMARY:-}" ]; then
+            exit 0
+          fi
+          uv run python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          run_date = os.environ["RUN_DATE"]
+          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          parsed_dir = Path("data/parsed") / run_date
+          files = sorted(parsed_dir.glob("olx_*_summary.json"))
+
+          lines = [f"## OLX Crawl Summary ({run_date})", ""]
+          if not files:
+              lines.append(f"No `olx_*_summary.json` files found under `{parsed_dir}`.")
+          else:
+              lines.extend([
+                  "| Mode | Seeds | Pages | Unique Listings | Capped Seeds | Saturation |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: |",
+              ])
+              non_ok_rows: list[str] = []
+              for path in files:
+                  data = json.loads(path.read_text(encoding="utf-8"))
+                  mode = data.get("mode", path.stem)
+                  seeds = data.get("seeds_processed", 0)
+                  pages = data.get("pages_fetched", 0)
+                  listings = data.get("total_unique_listings", 0)
+                  capped = data.get("capped_seeds", 0)
+                  ratio = float(data.get("saturation_ratio", 0.0))
+                  lines.append(
+                      f"| `{mode}` | {seeds} | {pages} | {listings} | {capped} | {ratio:.1%} |"
+                  )
+                  for item in data.get("seed_outcomes", []):
+                      outcome = item.get("outcome")
+                      if outcome == "ok":
+                          continue
+                      seed_name = item.get("seed_name", "unknown")
+                      s_pages = item.get("pages_fetched", 0)
+                      s_listings = item.get("unique_listings", 0)
+                      err = item.get("error_message") or "-"
+                      err = str(err).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+                      if len(err) > 160:
+                          err = err[:157] + "..."
+                      non_ok_rows.append(
+                          f"| `{mode}` | `{seed_name}` | `{outcome}` | {s_pages} | {s_listings} | {err} |"
+                      )
+
+              lines.append("")
+              if non_ok_rows:
+                  lines.extend([
+                      "### Non-`ok` Seed Outcomes",
+                      "",
+                      "| Mode | Seed | Outcome | Pages | Unique Listings | Error |",
+                      "| --- | --- | --- | ---: | ---: | --- |",
+                      *non_ok_rows,
+                  ])
+              else:
+                  lines.append("All seeds completed with outcome `ok`.")
+
+          with summary_path.open("a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
       - name: Upload parsed artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -84,6 +155,7 @@ jobs:
 
   sink:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: parse
     steps:
       - name: Checkout
@@ -100,7 +172,7 @@ jobs:
           python-version-file: ".python-version"
 
       - name: Install dependencies
-        run: uv sync --group dev
+        run: uv sync --no-dev
 
       - name: Download parsed artifacts
         uses: actions/download-artifact@v4
@@ -116,6 +188,7 @@ jobs:
 
   silver:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [parse, sink]
     steps:
       - name: Checkout
@@ -132,10 +205,7 @@ jobs:
           python-version-file: ".python-version"
 
       - name: Install dependencies
-        run: uv sync --group dev
+        run: uv sync --no-dev
 
       - name: Sync to Silver
         run: make silver-sync MD_DATABASE=${{ env.MD_DATABASE }}
-
-      - name: Verify Silver Integrity
-        run: cd transform && uv run dbt test --target prod

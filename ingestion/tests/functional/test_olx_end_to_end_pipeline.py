@@ -2,6 +2,7 @@ import json
 from datetime import UTC, date, datetime
 from unittest.mock import MagicMock, patch
 
+import pytest
 from domus_dweller.sinks.motherduck import load_rows_to_motherduck
 from domus_dweller.sources.olx.parser import parse_search_results
 
@@ -90,7 +91,13 @@ def test_olx_end_to_end_pipeline_logic() -> None:
         ]
     )
     insert_result = MagicMock()
-    mock_con.execute.side_effect = [pragma_result, insert_result]
+    mock_con.execute.side_effect = [
+        pragma_result,
+        MagicMock(),  # BEGIN TRANSACTION
+        MagicMock(),  # DELETE existing rows for the day
+        insert_result,
+        MagicMock(),  # COMMIT
+    ]
 
     # We call the sink logic which performs the final normalization
     with (
@@ -124,11 +131,17 @@ def test_olx_end_to_end_pipeline_logic() -> None:
 
     # 5. Then: Verify the data sent to MotherDuck
     assert inserted == 1
-    assert mock_con.execute.call_count == 2
-    sql = mock_con.execute.call_args_list[1].args[0]
+    statements = [call.args[0] for call in mock_con.execute.call_args_list]
+    assert len(statements) == 5
+    assert statements[1] == "BEGIN TRANSACTION"
+    assert statements[2].startswith("DELETE FROM bronze.rent_bronze")
+    assert mock_con.execute.call_args_list[2].kwargs["parameters"] == ["olx", "2026-04-05"]
+    sql = statements[3]
     assert "INSERT INTO bronze.rent_bronze (" in sql
     assert 'SELECT arrow_table."source"' in sql
     assert "extra_not_in_table" not in sql
+    assert statements[4] == "COMMIT"
+    mock_con.close.assert_called_once()
     mock_table.from_pylist.assert_called_once()
     sent_rows = mock_table.from_pylist.call_args.args[0]
     assert len(sent_rows) == 1
@@ -152,3 +165,74 @@ def test_olx_end_to_end_pipeline_logic() -> None:
     # Verify that the original data is intact in the flat structure
     assert md_row["price_total"] == 3500.0
     assert md_row["seller_segment"] == "private"
+
+
+def test_olx_end_to_end_pipeline_rolls_back_and_closes_on_insert_failure() -> None:
+    listings = [
+        {
+            "source": "olx",
+            "source_listing_id": "olx-123",
+            "source_url": "https://www.olx.pl/d/oferta/mieszkanie-krakow-ID123.html",
+            "price_total": 3500.0,
+        }
+    ]
+
+    mock_con = MagicMock()
+    pragma_result = MagicMock()
+    pragma_result.fetchall.return_value = _pragma_rows_for(
+        [
+            "source",
+            "source_listing_id",
+            "source_url",
+            "mode",
+            "snapshot_date",
+            "layer",
+            "ingested_at",
+            "payload_hash",
+            "raw_json",
+            "price_total",
+        ]
+    )
+    mock_con.execute.side_effect = [
+        pragma_result,
+        MagicMock(),  # BEGIN TRANSACTION
+        MagicMock(),  # DELETE
+        RuntimeError("insert boom"),  # INSERT
+        MagicMock(),  # ROLLBACK
+    ]
+
+    with (
+        patch("duckdb.connect", return_value=mock_con),
+        patch("os.getenv", return_value="fake-token"),
+        patch("pyarrow.Table") as mock_table,
+    ):
+        mock_arrow_table = MagicMock()
+        mock_arrow_table.column_names = [
+            "source",
+            "source_listing_id",
+            "source_url",
+            "mode",
+            "snapshot_date",
+            "layer",
+            "ingested_at",
+            "payload_hash",
+            "raw_json",
+            "price_total",
+        ]
+        mock_table.from_pylist.return_value = mock_arrow_table
+        with pytest.raises(RuntimeError, match="insert boom"):
+            load_rows_to_motherduck(
+                listings,
+                mode="rent",
+                database="test_db",
+                snapshot_date=date(2026, 4, 5),
+                ingested_at=datetime(2026, 4, 5, 12, 0, 0, tzinfo=UTC),
+            )
+
+    statements = [call.args[0] for call in mock_con.execute.call_args_list]
+    assert statements[1] == "BEGIN TRANSACTION"
+    assert statements[2].startswith("DELETE FROM bronze.rent_bronze")
+    assert "INSERT INTO bronze.rent_bronze" in statements[3]
+    assert statements[4] == "ROLLBACK"
+    assert "COMMIT" not in statements
+    mock_con.close.assert_called_once()

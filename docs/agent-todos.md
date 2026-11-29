@@ -1,16 +1,62 @@
 # Agent To-Dos
 
-Current objective: start Gold/Analytics.
+Current objective: make the data map-ready. Gold/H3 is blocked until location, structure,
+and detail coverage are fixed.
+
+## Measured Baseline (2026-11-22)
+
+- Range: 2026-04-04 → 2026-11-22 (233 days).
+- Bronze: 389,966 rent rows / 23,320 listings; 402,559 sale rows / 17,179 listings.
+- Silver: 40,499 identities; 125,687 versions (3.10 per listing); 5,100 current.
+- Latest day: 3,887 rent + 1,213 sale active. Current = active in all three Silver tables.
+
+Latest-day coverage:
+
+| Field | Rent | Sale |
+|---|---:|---:|
+| `price_total` | 100% | 100% |
+| `area_sqm` | 77.4% | 98.0% |
+| `rooms` | 40.6% | — |
+| `district` | 54.0% | 20.9% |
+| `latitude` / `longitude` | 41.7% | 13.1% |
+| `rent_additional` | 0.8% | — |
+| `building_type` | 1.1% | — |
+| `seller_segment` non-null | 100%* | 100%* |
+
+\* `seller_segment` is `COALESCE(..., 'unknown')`; the sample rows are all `unknown`, so
+100% non-null does not mean classified.
+
+Confirmed duplicate days (re-runs, no delete-before-insert):
+
+| Date | Rent rows / dup | Sale rows / dup |
+|---|---|---|
+| 2026-09-19 | 12,212 / 6,031 | 11,127 / 5,536 |
+| 2026-07-26 | 922 / 743 | 624 / 438 |
+| 2026-07-21 | 249 / 101 | 266 / 110 |
+| 2026-04-06 | 428 / 252 | 444 / 278 |
+| 2026-04-04 | 429 / 268 | 444 / 286 |
+
+## Live MotherDuck Check (2026-11-29)
+
+Note: Bronze duplicate cleanup was executed on live `my_db` on 2026-11-29; Silver tables on `my_db` still run pre-branch `master` until the branch is deployed and `make silver-sync` + `make enrich-local` run.
+
+- `bronze.rent_bronze`: cleaned 5 duplicate days via `cleanup_duplicates.py` (`415,311 -> 407,916` rows, `7,395` duplicates removed; includes `2,934` rows from `2026-11-29` crawl); re-verified via `--dry-run` (`duplicate_days=0`, `duplicate_rows_to_remove=0`).
+- `bronze.sale_bronze`: cleaned 5 duplicate days via `cleanup_duplicates.py` (`410,651 -> 404,003` rows, `6,648` duplicates removed; includes `1,046` rows from `2026-11-29` crawl); re-verified via `--dry-run` (`duplicate_days=0`, `duplicate_rows_to_remove=0`).
+- `bronze.listing_details`: table exists via bootstrap, 0 rows.
+- `silver.listing_identity` (41,433 pre-cleanup check) / `silver.listing_versions` (`131,198` rows, `123,811` distinct `dbt_scd_id`s due to legacy `seed_silver_history`) / `silver.listing_current` (4,357 active on `2026-11-28`: 3,351 rent + 1,006 sale) — prod Silver tables still use the pre-branch schema (no `property_type` or `delisted_at` deployed yet; first post-deploy `silver-sync` will `ALTER TABLE ADD COLUMN property_type` and perform a one-time active-catalog version rollover).
+- Pre-deploy `2026-11-28` `silver.listing_current` coverage: Rent coords 37.7%, district 49.5%, `rent_additional` 1.6%, `building_type` 3.2%; Sale coords 21.4%, district 24.8%.
+- `notebooks/eda_motherduck_raw.ipynb`: saved outputs are stale from `2026-07-18` and queries need refreshing + filtering (`property_type`, bounds, `seller_segment` distribution) after post-deploy `silver-sync`.
 
 ## Current Baseline
 
 - Source scope: OLX only.
 - Geography: Krakow + nearby municipalities (~30 km).
 - Modes: `rent`, `sale`.
-- Bronze policy: append-only, no dedup, no SCD.
-- Silver policy: SCD Type 2 with `change_hash` on core fields.
+- Bronze policy: append-only across days, transactional per-day delete-before-insert (`motherduck.py`), 5 historical duplicate days cleaned (`cleanup_duplicates.py`), no SCD.
+- Silver policy: SCD Type 2 with dbt `check_cols` across 13 fields (`property_type`, `price_total`, `rent_additional`, `area_sqm`, `rooms`, `floor`, `district`, `city`, `latitude`, `longitude`, `building_type`, `market_type`, `seller_segment`) + `≥60%` trailing 7-day median healthy-snapshot gate.
 - Warehouse: MotherDuck (DuckDB).
-- Scheduler: GitHub Actions (`parse` job + `sink` job + `silver-sync` job).
+- Scheduler: GitHub Actions (`parse` job + `sink` job + `silver` job, `UV_NO_DEV=1` / `uv sync --no-dev`).
+- Detail enrichment: `bronze.listing_details` + `make enrich-local --from-db --only-new --stale-days 14` implemented in current branch; GHA `daily-olx-enrich` remains best-effort (`continue-on-error: true`) and prod `my_db` still has 0 rows until local enrichment runs.
 
 ## Completed Milestones
 
@@ -24,45 +70,134 @@ Current objective: start Gold/Analytics.
 - [x] Expand extraction from `detail_params` into normalized typed fields.
 - [x] Add normalization for high-value OLX params per mode (rent vs sale).
 - [x] Add parser regression fixtures for known noisy `detail_params` keys.
-- [x] **Urgent:** Fix parser coverage for `area_sqm`, `rooms`, `floor`, and `price_per_sqm` via parser-driven extraction.
-- [x] Safe extraction of missing `district` and `city` from title and location text for `rent` and `sale`.
+- [x] Fix parser coverage for `area_sqm`, `rooms`, `floor`, and `price_per_sqm`.
+- [x] Safe extraction of missing `district` and `city` from title and location text.
 
-## Active Backlog
+3. Ingestion performance.
+- [x] Parallel Python seed orchestrator with pagination wrap detection.
+- [x] `curl_cffi` browser TLS impersonation and `--only-new` delta mode.
+- [x] Expose `rent_additional`, building type, market type, and seller in Silver models.
 
-### Ingestion Performance & Detail Enrichment
-- [x] Execute OLX optimization & detail digestion plan: [docs/olx-performance-and-enrichment-plan.md](/home/user/domus-dweller/docs/olx-performance-and-enrichment-plan.md)
-  - [x] Implement parallel Python seed orchestrator with pagination wrap detection (~5x speedup).
-  - [x] Upgrade `enrich.py` to `curl_cffi` browser TLS impersonation and `--only-new` delta mode.
-  - [x] Expose `rent_additional` (administrative rent), building type, market type, and seller in Silver models.
+4. Audit 2026-11-22.
+- [x] Measure warehouse volume, active counts, and latest-day coverage.
+- [x] Confirm duplicate rows on re-run days.
+- [x] Confirm detail enrichment is not landing (0.8% admin rent, 1.1% building type).
+- [x] Identify missing `property_type` and the `CID` token in detail URLs.
+- [x] Identify `parse_detail_page` as missing coordinate and district extraction.
 
-### Data Quality
+## P0 — Data Correctness (blocks Gold)
 
-- [ ] Implement outlier rejection in Silver (e.g., total price < 100 PLN, > 10M PLN).
+### Detail enrichment
+- [x] Add append-only `bronze.listing_details`
+  (`source`, `source_listing_id`, `mode`, `detail_json`, `fetched_at`, `fetch_status`).
+- [x] Add `make enrich-local`: run from a residential IP using the shared `RateLimiter`.
+- [x] Extend `make enrich-local` / `enrich.py` to query active listings directly from
+  MotherDuck (`--from-db`) and support a staleness TTL (`--stale-days`, `STALE_DAYS=14`).
+- [x] Change the delta from "ID exists in Silver/Bronze" to "no current detail row".
+  `--only-new` checks `bronze.listing_details` for successful (`ok`) fetches (within
+  `--stale-days` when set).
+- [x] Keep `max_consecutive_403=8` as a protective soft-stop circuit breaker (records
+  `http_403`, flushes batches of `50` and in `finally:`, raises DB errors under
+  `--from-db`, exits 0 on soft stop, and resumes un-`ok` rows next run).
+- [x] Extend `parse_detail_page` for `latitude`, `longitude`, `district`, `city`,
+  `municipality`, `area_sqm`, `rooms`, `floor`, `rent_additional`, `building_type`,
+  `market_type`, `furnished`, `elevator`, `pets_allowed`, `parking`.
+- [x] Fix `parking`: `True if detail_params.get("parking")` makes `"nie"` true.
+- [x] Add fixture tests for every new field.
 
-### Observability
+### Property type
+- [x] Stamp `seed.property_type` on every row in `_crawl_seed`.
+- [x] Add `property_type` to staging, the snapshot `check_cols`, and `schema.yml`.
+- [x] Backfill history via title heuristics and category fallback; leave unresolved rows `unknown`.
+- [ ] Decide `pokoje`: recommended exclude from Gold v1, keep in Silver flagged.
 
-- [ ] Add run summary in GitHub Actions with counts by mode.
-- [ ] Record parse count vs sink count to detect data loss.
-- [ ] Add simple null-rate report notebook for key columns.
+### Idempotency
+- [x] Delete `(source, snapshot_date)` before insert, inside a transaction.
+- [x] One-time cleanup of duplicate days, keeping the richest payload (executed on live
+  `my_db` 2026-11-29 via `cleanup_duplicates.py`: `7,395` rent + `6,648` sale duplicates
+  removed; `--dry-run` verified `0` remaining).
+- [x] Deterministic staging tie-break (most populated fields, then `payload_hash`).
+- [x] Test: loading the same JSON twice leaves the row count unchanged.
 
-## Gold / Analytics Backlog
+### Delisting / partial days
+- [x] Snapshot only when the day has ≥60% of the trailing 7-day median listing count, or
+  when the parse job reports all seeds healthy (declarative per-mode `≥60%` trailing
+  7-day median gate with `prior_days < 3` grace in `stg_bronze_listings.sql` and
+  `listing_identity.sql`).
+- [x] `is_active` = seen within the last 2 snapshot days, not "latest row not closed".
+- [x] Add `delisted_at`; do not use snapshot `dbt_valid_to` alone for market exit.
+- [x] Test: full day → half day → full day produces no delistings.
 
-- [ ] Define Gold table contracts for:
-  - Daily H3 aggregates
-  - Area-level trends
-- [ ] Implement initial Gold transformation scripts.
-- [ ] Create basic Jupyter notebook for rent/sale trend analysis.
+### Sale coverage
+- [x] Orchestrator emits per-seed outcome (`ok`, `empty`, `page_cap`, `wrap`,
+  `fetch_error`) with pages and unique IDs.
+- [x] If Kraków sale hits the 30-page cap, slice by district or price band
+  (`DEFAULT_SALE_PRICE_BANDS`: `<350k`, `350k-550k`, `550k-800k`, `800k-1.2M`, `1.2M+`).
+- [x] Add a saturation metric to the run summary (`capped_seeds`, `saturation_ratio`,
+  `olx_<mode>_summary.json`, `$GITHUB_STEP_SUMMARY`).
+
+### Validity
+- [x] Price, area, room, and coordinate bounds as `severity: warn` dbt tests
+  (4 singular tests in `transform/tests/`).
+- [ ] Filter in Gold, not Bronze.
+- [x] Reject coords outside the Kraków bbox (`49.5–50.5`, `19.3–20.6`) and `(0,0)`.
+- [x] Soften `listing_current.price_total` from error to warn, or filter null-price rows.
+
+## P1 — Gold / Analytics
+
+- [ ] Compute `h3_cell_res8` / `h3_cell_res9` in Python at ingest; store on the row.
+- [ ] `intermediate/int_listing_daily_state`: date spine × listings, as-of join on version
+  windows.
+- [ ] `gold/gold_h3_daily_metrics`: date, resolution, cell, mode, property_type,
+  seller_segment → count, median price, median price/m², p25/p75.
+- [ ] `gold/gold_area_trends`: district/city daily and weekly series.
+- [ ] Publish rolling 30/90-day medians; daily per-cell samples are too sparse.
+- [ ] Add `rent_total_monthly = price_total + COALESCE(rent_additional, 0)`.
+- [ ] `bronze.ingest_runs` per mode: seeds, pages, rows parsed/inserted, duration,
+  errors, detail coverage.
+- [ ] GHA job summary with counts and null rates for price/area/district/coords
+  (crawl & saturation summary is now in `$GITHUB_STEP_SUMMARY`; null rates remain TODO).
+- [ ] Freshness guard: fail if `MAX(snapshot_date) < current_date - 1`.
+- [ ] Coverage SLI: alert when detail coverage on active listings falls below threshold.
+- [x] Add `timeout-minutes`; make seed failures exit non-zero (`parse: 90`, `sink: 15`,
+  `silver: 20` in `daily-olx-motherduck.yml`; `orchestrator.py` exits 1 when all seeds
+  in a mode hit `fetch_error`).
+- [ ] Replace the four copies of district/city rules with one `geo_areas` dbt seed and
+  one Python loader.
+- [ ] Add `unique` tests on `(source, source_listing_id, mode)` and `dbt_scd_id`;
+  relationships between identity, current, and versions (`listing_versions.dbt_scd_id`
+  `unique` warn + `not_null` error added in `schema.yml`; `(source, source_listing_id,
+  mode)` `unique` and cross-model `relationships` remain TODO).
+- [ ] Expose already-collected fields (`furnished`, `elevator`, `pets_allowed`,
+  `room_type`, `preferred_tenants`, `land_area_sqm`) in staging.
+
+## P2 — Cleanup
+
+- [ ] Remove or rename `transform/macros/seed_silver_history.sql`; it can replace the
+  real snapshot table (its `dbt_scd_id` MD5 hash fix is in place, macro still exists).
+- [ ] Remove legacy `fetch.py` / `fetch_search.py` / `ingest_motherduck.py` duplicate
+  fetch paths; keep one fetcher.
+- [ ] Add a canonical Pydantic record and a `SourceAdapter` protocol.
+- [x] Run CI on `dev` as well as `master`.
+- [x] Split notebook dependencies; use `uv sync --no-dev` in GHA jobs
+  (`daily-olx-motherduck.yml` uses `UV_NO_DEV: "1"` / `uv sync --no-dev`).
+- [ ] Reconcile `docs/collection-policy.md` with the `curl_cffi` TLS-impersonation path.
+- [x] Update stale docs: `README.md`, `AGENTS.md`, `apps/web/README.md`,
+  `notebooks/README.md`, `docs/testing.md`, and remaining repo markdown docs.
 
 ## Source Expansion (Later)
 
-- [ ] Re-introduce second source after Silver flow is robust.
-- [ ] Keep adapter interface source-isolated.
-- [ ] Reuse Bronze contract and sink path for new sources.
+- [ ] Re-introduce a second source after Gold is live and coverage targets are met.
+- [ ] Keep the adapter interface source-isolated.
+- [ ] Reuse the Bronze contract and sink path for new sources.
 
 ## Definition Of Done For Current Phase
 
-- [x] At least 3 consecutive daily OLX runs complete in GitHub Actions.
-- [x] `rent_bronze` and `sale_bronze` both receive rows every day.
-- [x] Core parser and sink tests are green.
-- [x] Silver Sync merges Bronze observations into Identity and Version tables.
-- [x] Documentation is consistent with OLX + MotherDuck Bronze/Silver flow.
+- [ ] Active-listing coverage: coordinates ≥85%, district ≥80%, rooms ≥80% rent,
+  area ≥90%.
+- [ ] Detail fields ≥70% of active rent listings.
+- [x] Zero duplicate `(source, source_listing_id, snapshot_date)` rows.
+- [x] A simulated half day produces no delistings.
+- [x] Per-seed outcomes recorded; sale cap-hit visible.
+- [ ] Gold H3 and area trends built on rolling medians.
+- [x] Docs consistent with the actual pipeline.

@@ -5,3 +5,4 @@ sources:
     tables:
       - name: rent_bronze
       - name: sale_bronze
+      - name: listing_details

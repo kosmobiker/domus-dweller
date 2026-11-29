@@ -14,9 +14,11 @@ def _seller_segment_from_text(seller_text: str) -> str:
     return "unknown"
 
 
-def _seller_type_from_text(seller_text: str) -> str:
+def _seller_type_from_text(seller_text: str, *, is_business: bool | None = None) -> str:
+    if is_business is False:
+        return "private"
     normalized = seller_text.casefold()
-    if "osoba prywatna" in normalized or "prywat" in normalized:
+    if is_business is None and ("osoba prywatna" in normalized or "prywat" in normalized):
         return "private"
     if "deweloper" in normalized:
         return "developer"
@@ -47,6 +49,36 @@ def parse_detail_page(raw_html: str) -> dict:
     seller_text = " ".join([*seller_badges, seller_name or ""]).strip()
     description = _extract_detail_description(tree)
     evidence_text = " ".join(part for part in [detail_title, description] if part).strip()
+    ad_state = _detail_ad_state(tree)
+    location = ad_state.get("location")
+    if not isinstance(location, dict):
+        location = {}
+    map_obj = ad_state.get("map")
+    if not isinstance(map_obj, dict):
+        map_obj = {}
+
+    city = _clean_text(location.get("cityName")) or _extract_page_city(tree)
+    path_name = _clean_text(location.get("pathName"))
+    district = _clean_text(location.get("districtName"))
+    if district is None or district == "Kraków":
+        inferred_district = extract_district_from_text(path_name) or extract_district_from_text(
+            evidence_text
+        )
+        if inferred_district is not None:
+            district = inferred_district
+    location_approx = path_name or _build_location_approx(city=city, district=district)
+
+    # `isBusiness` is source data; seller badges and names are text heuristics.
+    raw_is_business = ad_state.get("isBusiness")
+    is_business = raw_is_business if isinstance(raw_is_business, bool) else None
+    seller_type = _seller_type_from_text(seller_text, is_business=is_business)
+    if is_business is True:
+        seller_segment = "professional"
+    elif is_business is False:
+        seller_segment = "private"
+    else:
+        seller_segment = _seller_segment_from_text(seller_text)
+
     rooms = _extract_rooms(detail_params.get("liczba pokoi"))
     if rooms is None:
         rooms = _extract_rooms_from_room_type(detail_params.get("rodzaj pokoju"))
@@ -75,13 +107,19 @@ def parse_detail_page(raw_html: str) -> dict:
         "elevator": _extract_yes_no(detail_params.get("winda")),
         "pets_allowed": _extract_yes_no(detail_params.get("zwierzęta")),
         "room_type": detail_params.get("rodzaj pokoju"),
-        "parking": True if detail_params.get("parking") else None,
+        "parking": _extract_parking(detail_params.get("parking")),
         "preferred_tenants": detail_params.get("preferowani"),
         "building_floors": _extract_building_floors(detail_params.get("liczba pięter")),
         "land_area_sqm": _extract_area_sqm(detail_params.get("powierzchnia działki")),
         "price_per_sqm_source": _extract_price_per_sqm(detail_params.get("cena za m²")),
-        "seller_segment": _seller_segment_from_text(seller_text),
-        "seller_type": _seller_type_from_text(seller_text),
+        "city": city,
+        "district": district,
+        "municipality": city,
+        "location_approx": location_approx,
+        "latitude": _as_float(map_obj.get("lat")),
+        "longitude": _as_float(map_obj.get("lon")),
+        "seller_segment": seller_segment,
+        "seller_type": seller_type,
         "seller_name": seller_name,
         "seller_profile_url": seller_profile_url,
         "detail_params": detail_params,
@@ -183,6 +221,8 @@ def _parse_jsonld_offers(tree: HTMLParser, *, page_city: str | None) -> list[dic
         try:
             payload = json.loads(raw_json)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
             continue
 
         offers_block = payload.get("offers")
@@ -369,7 +409,10 @@ def _extract_area_sqm(area_text: str | None) -> float | None:
     if not area_text:
         return None
     normalized = area_text.replace(",", ".")
-    match = re.search(r"(\d{1,4}(?:\.\d{1,2})?)\s*(?:m2|m\^2|m²)", normalized, re.IGNORECASE)
+    # Polish listings group thousands with a dot or space ("1.200 m²"). Collapse the
+    # separator only when it groups exactly three digits, so "45.50" stays a decimal.
+    normalized = re.sub(r"(?<=\d)[.\s](?=\d{3}(?!\d))", "", normalized)
+    match = re.search(r"(\d{1,8}(?:\.\d{1,2})?)\s*(?:m2|m\^2|m²)", normalized, re.IGNORECASE)
     if match is None:
         return None
     try:
@@ -492,12 +535,28 @@ def _extract_additional_rent(
 def _extract_yes_no(text: str | None) -> bool | None:
     if not text:
         return None
-    normalized = text.casefold()
-    if normalized.startswith("tak"):
+    normalized = text.strip().casefold()
+    if not normalized:
+        return None
+    if re.match(r"^tak(?:\b|$)", normalized):
         return True
-    if normalized.startswith("nie"):
+    if re.match(r"^nie(?:\b|$)", normalized):
         return False
     return None
+
+
+def _extract_parking(parking_text: str | None) -> bool | None:
+    """Parking values are free text ("tak", "nie", "brak", "w garażu").
+
+    Presence of the key does not mean a parking spot: "nie" and "brak" are explicit
+    negatives and must not become True.
+    """
+    if not parking_text or not parking_text.strip():
+        return None
+    answer = _extract_yes_no(parking_text)
+    if answer is not None:
+        return answer
+    return "brak" not in parking_text.casefold()
 
 
 def _extract_building_floors(text: str | None) -> int | None:
@@ -562,6 +621,8 @@ def _extract_page_city(tree: HTMLParser) -> str | None:
             payload = json.loads(raw_json)
         except json.JSONDecodeError:
             continue
+        if not isinstance(payload, dict):
+            continue
         content_location = payload.get("contentLocation")
         if isinstance(content_location, dict):
             city = str(content_location.get("name", "")).strip()
@@ -570,7 +631,11 @@ def _extract_page_city(tree: HTMLParser) -> str | None:
 
         if payload.get("@type") == "BreadcrumbList":
             items = payload.get("itemListElement", [])
+            if not isinstance(items, list):
+                continue
             for item in reversed(items):
+                if not isinstance(item, dict):
+                    continue
                 name = str(item.get("name", "")).strip()
                 if " - " in name:
                     candidate = name.split(" - ")[-1].strip()
@@ -622,12 +687,21 @@ def _merge_card_and_jsonld(card_listings: list[dict], jsonld_listings: list[dict
             jsonld = by_id[listing_id]
             enriched["title"] = jsonld.get("title") or enriched.get("title")
             enriched["description"] = jsonld.get("description") or enriched.get("description")
+            # Structured seller data is authoritative over card badge text: a card
+            # can say "Osoba prywatna" while the ad itself is a business listing.
+            # `unknown` is "no signal", not a classification, so it never wins.
+            jsonld_seller = jsonld.get("seller_segment")
+            if jsonld_seller and jsonld_seller != "unknown":
+                enriched["seller_segment"] = jsonld_seller
+            if jsonld.get("seller_type"):
+                enriched["seller_type"] = jsonld["seller_type"]
             enriched["price_total"] = jsonld.get("price_total") or enriched.get("price_total")
             enriched["price_per_sqm_source"] = jsonld.get("price_per_sqm_source") or enriched.get(
                 "price_per_sqm_source"
             )
             enriched["currency"] = jsonld.get("currency") or enriched.get("currency")
             enriched["area_sqm"] = jsonld.get("area_sqm") or enriched.get("area_sqm")
+            enriched["rooms"] = enriched.get("rooms") or jsonld.get("rooms")
             enriched["district"] = jsonld.get("district") or enriched.get("district")
             enriched["city"] = jsonld.get("city") or enriched.get("city")
             enriched["municipality"] = jsonld.get("municipality") or enriched.get("municipality")
@@ -657,96 +731,179 @@ def _merge_card_and_jsonld(card_listings: list[dict], jsonld_listings: list[dict
     return merged
 
 
-def _parse_prerendered_state(tree: HTMLParser) -> dict[str, dict]:
+def _nested_get(value: object, *keys: str) -> object:
+    """Walk nested dicts without raising on unexpected shapes."""
+    current: object = value
+    for key in keys:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current
+
+
+def _clean_text(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _as_float(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int | float):
+        return float(value)
+    try:
+        return float(str(value).strip())
+    except ValueError:
+        return None
+
+
+def _normalize_js_escapes(match: re.Match[str]) -> str:
+    escape = match.group(1)
+    if escape == "'":
+        return "'"
+    if escape.startswith("x") and len(escape) == 3:
+        return f"\\u00{escape[1:]}"
+    return match.group(0)
+
+
+def _decode_prerendered_state(tree: HTMLParser) -> dict | None:
+    """Decode `window.__PRERENDERED_STATE__` from a search or detail page."""
+    decoder = json.JSONDecoder(strict=False)
     for script in tree.css("script"):
         text = script.text()
-        if text and "__PRERENDERED_STATE__" in text:
-            match = re.search(r'__PRERENDERED_STATE__\s*=\s*"(.*?)";', text)
-            if match:
-                raw_s = match.group(1)
-                state = None
-                try:
-                    decoded_js = json.loads('"' + raw_s + '"')
-                    state = json.loads(decoded_js)
-                except Exception:
-                    try:
-                        raw_state = raw_s.encode("utf-8").decode("unicode_escape")
-                        state = json.loads(raw_state)
-                    except Exception:
-                        pass
-                if not state or not isinstance(state, dict):
-                    continue
+        if not text or "__PRERENDERED_STATE__" not in text:
+            continue
+        for match in re.finditer(r"__PRERENDERED_STATE__\s*=\s*", text):
+            pos = match.end()
+            try:
+                decoded, _ = decoder.raw_decode(text, pos)
+                if isinstance(decoded, str):
+                    decoded = json.loads(decoded, strict=False)
+                if isinstance(decoded, dict):
+                    return decoded
+            except Exception:
+                pass
 
-                ads = state.get("listing", {}).get("listing", {}).get("ads", [])
-                prerendered_data = {}
-                for ad in ads:
-                    ad_id = str(ad.get("id") or "").strip()
-                    url = str(ad.get("url") or ad.get("urlPath") or "").strip()
-                    short_id = _extract_olx_listing_id(url)
-                    if not ad_id and not short_id:
-                        continue
+            string_match = re.match(r'"((?:[^"\\]+|\\.)*)"', text[pos:], re.S)
+            if not string_match:
+                continue
+            normalized_raw = re.sub(
+                r"\\(x[0-9a-fA-F]{2}|.)",
+                _normalize_js_escapes,
+                string_match.group(1),
+            )
+            try:
+                decoded_str = json.loads(f'"{normalized_raw}"', strict=False)
+                state = json.loads(decoded_str, strict=False)
+                if isinstance(state, dict):
+                    return state
+            except Exception:
+                continue
+    return None
 
-                    params_raw = ad.get("params", [])
-                    params_dict = {}
-                    for p in params_raw:
-                        if isinstance(p, dict) and "name" in p and "value" in p:
-                            params_dict[str(p["name"]).casefold()] = str(p["value"]).strip()
 
-                    desc = str(ad.get("description") or "").replace("<br />", "\n").strip()
-                    title = str(ad.get("title") or "").strip()
-                    is_business = ad.get("isBusiness")
-                    seller_segment = None
-                    if is_business is False:
-                        seller_segment = "private"
-                    elif is_business is True:
-                        seller_segment = "professional"
-
-                    price_obj = ad.get("price")
-                    price_total = None
-                    currency = None
-                    if isinstance(price_obj, dict):
-                        regular_price = price_obj.get("regularPrice")
-                        if isinstance(regular_price, dict):
-                            val = regular_price.get("value")
-                            if isinstance(val, (int, float)):
-                                price_total = float(val)
-                            curr_code = regular_price.get("currencyCode")
-                            if curr_code:
-                                currency = str(curr_code).strip()
-                        if price_total is None and price_obj.get("displayValue"):
-                            p_tot, curr = _extract_price_fields(str(price_obj["displayValue"]))
-                            price_total = p_tot
-                            currency = curr or currency
-
-                    loc = ad.get("location") or {}
-                    city = loc.get("cityName")
-                    district = loc.get("districtName")
-                    path_name = loc.get("pathName")
-                    map_obj = ad.get("map") or {}
-                    lat = map_obj.get("lat")
-                    lon = map_obj.get("lon")
-
-                    entry = {
-                        "detail_params": params_dict,
-                        "description": desc,
-                        "title": title,
-                        "seller_segment": seller_segment,
-                        "price_total": price_total,
-                        "currency": currency,
-                        "city": str(city).strip() if city else None,
-                        "district": str(district).strip() if district else None,
-                        "location_approx": str(path_name).strip() if path_name else None,
-                        "latitude": float(lat) if isinstance(lat, (int, float)) else None,
-                        "longitude": float(lon) if isinstance(lon, (int, float)) else None,
-                    }
-                    if ad_id:
-                        prerendered_data[f"olx-{ad_id}"] = entry
-                        prerendered_data[ad_id] = entry
-                    if short_id:
-                        prerendered_data[short_id] = entry
-
-                return prerendered_data
+def _detail_ad_state(tree: HTMLParser) -> dict:
+    """Return the ad object from a detail page (or an empty dict)."""
+    state = _decode_prerendered_state(tree)
+    if not state:
+        return {}
+    detail_ad = _nested_get(state, "ad", "ad")
+    if isinstance(detail_ad, dict) and detail_ad:
+        return detail_ad
+    # Some page variants reuse the search-page shape.
+    ads = _nested_get(state, "listing", "listing", "ads")
+    if isinstance(ads, list) and ads and isinstance(ads[0], dict):
+        return ads[0]
     return {}
+
+
+def _parse_prerendered_state(tree: HTMLParser) -> dict[str, dict]:
+    state = _decode_prerendered_state(tree)
+    if not state:
+        return {}
+
+    ads = _nested_get(state, "listing", "listing", "ads")
+    if not isinstance(ads, list):
+        # Malformed or reshaped state: fall back to the card parser
+        # instead of crashing the whole crawl.
+        return {}
+    prerendered_data = {}
+    for ad in ads:
+        if not isinstance(ad, dict):
+            continue
+        ad_id = str(ad.get("id") or "").strip()
+        url = str(ad.get("url") or ad.get("urlPath") or "").strip()
+        short_id = _extract_olx_listing_id(url)
+        if not ad_id and not short_id:
+            continue
+
+        params_raw = ad.get("params") or []
+        params_dict = {}
+        if isinstance(params_raw, list):
+            for p in params_raw:
+                if isinstance(p, dict) and "name" in p and "value" in p:
+                    params_dict[str(p["name"]).casefold()] = str(p["value"]).strip()
+
+        desc = str(ad.get("description") or "").replace("<br />", "\n").strip()
+        title = str(ad.get("title") or "").strip()
+        is_business = ad.get("isBusiness")
+        seller_segment = None
+        if is_business is False:
+            seller_segment = "private"
+        elif is_business is True:
+            seller_segment = "professional"
+
+        price_obj = ad.get("price")
+        price_total = None
+        currency = None
+        if isinstance(price_obj, dict):
+            regular_price = price_obj.get("regularPrice")
+            if isinstance(regular_price, dict):
+                val = regular_price.get("value")
+                if isinstance(val, (int, float)):
+                    price_total = float(val)
+                curr_code = regular_price.get("currencyCode")
+                if curr_code:
+                    currency = str(curr_code).strip()
+            if price_total is None and price_obj.get("displayValue"):
+                p_tot, curr = _extract_price_fields(str(price_obj["displayValue"]))
+                price_total = p_tot
+                currency = curr or currency
+
+        loc = ad.get("location")
+        if not isinstance(loc, dict):
+            loc = {}
+        city = loc.get("cityName")
+        district = loc.get("districtName")
+        path_name = loc.get("pathName")
+        map_obj = ad.get("map")
+        if not isinstance(map_obj, dict):
+            map_obj = {}
+        lat = map_obj.get("lat")
+        lon = map_obj.get("lon")
+
+        entry = {
+            "detail_params": params_dict,
+            "description": desc,
+            "title": title,
+            "seller_segment": seller_segment,
+            "price_total": price_total,
+            "currency": currency,
+            "city": _clean_text(city),
+            "district": _clean_text(district),
+            "location_approx": _clean_text(path_name),
+            "latitude": _as_float(lat),
+            "longitude": _as_float(lon),
+        }
+        if ad_id:
+            prerendered_data[f"olx-{ad_id}"] = entry
+            prerendered_data[ad_id] = entry
+        if short_id:
+            prerendered_data[short_id] = entry
+
+    return prerendered_data
 
 
 def _merge_with_prerendered(merged: list[dict], prerendered_state: dict[str, dict]) -> list[dict]:
@@ -761,13 +918,17 @@ def _merge_with_prerendered(merged: list[dict], prerendered_state: dict[str, dic
                 item["description"] = data["description"]
             if data.get("title") and not item.get("title"):
                 item["title"] = data["title"]
-            needs_seller = not item.get("seller_segment") or item.get("seller_segment") == "unknown"
-            if data.get("seller_segment") and needs_seller:
+            # `isBusiness` from the prerendered state is source data, not a text
+            # heuristic: it wins over a seller badge parsed from the card.
+            if data.get("seller_segment"):
                 item["seller_segment"] = data["seller_segment"]
 
-            if data.get("city") and not item.get("city"):
+            if data.get("city"):
                 item["city"] = data["city"]
-            if data.get("district") and not item.get("district"):
+                item["municipality"] = data["city"]
+            if data.get("district") and (
+                not item.get("district") or item.get("district") == "Kraków"
+            ):
                 item["district"] = data["district"]
             if data.get("location_approx") and (
                 not item.get("location_approx") or item.get("location_approx") == item.get("city")
@@ -784,9 +945,6 @@ def _merge_with_prerendered(merged: list[dict], prerendered_state: dict[str, dic
                 item["price_total"] = data["price_total"]
                 if data.get("currency"):
                     item["currency"] = data["currency"]
-
-            if data.get("city") and not item.get("municipality"):
-                item["municipality"] = data["city"]
 
             # Use parser regexes on detail_params if available!
             params = data.get("detail_params", {})

@@ -78,6 +78,60 @@ def test_collect_search_rows_success() -> None:
 
         assert len(rows) == 2
         assert rows[0]["source_listing_id"] == "1"
+        assert rows[0]["property_type"] == "flat"
+        assert rows[0]["property_type_source"] == "mieszkania"
+        assert rows[1]["source_listing_id"] == "2"
+        assert rows[1]["property_type"] == "flat"
+        assert rows[1]["property_type_source"] == "mieszkania"
+
+
+def test_collect_search_rows_stamps_property_type_and_unknown_fallback() -> None:
+    def _fake_fetch(url: str, client: MagicMock, *, timeout_sec: float) -> str:
+        return url
+
+    def _fake_parse(raw_html: str) -> list[dict[str, object]]:
+        if "page=2" in raw_html:
+            return []
+        if "domy" in raw_html:
+            return [{"source_listing_id": "house-1", "price": 5000}]
+        if "stancje-pokoje" in raw_html:
+            return [{"source_listing_id": "room-1", "price": 1200}]
+        if "lokale" in raw_html:
+            return [{"source_listing_id": "other-1", "price": 4000}]
+        return [
+            {"source_listing_id": "flat-1", "price": 2500},
+            {"source_listing_id": None, "price": 999},
+            {"source_listing_id": "", "price": 888},
+        ]
+
+    with (
+        patch(
+            "domus_dweller.sources.olx.ingest_motherduck._fetch_html",
+            side_effect=_fake_fetch,
+        ),
+        patch(
+            "domus_dweller.sources.olx.ingest_motherduck.parse_search_results",
+            side_effect=_fake_parse,
+        ),
+    ):
+        rows = ingest_motherduck._collect_search_rows(
+            mode="rent",
+            cities=["krakow"],
+            property_types=["mieszkania", "domy", "pokoje", "lokale"],
+            pages=2,
+            search_timeout_sec=1.0,
+        )
+
+    by_id = {
+        row["source_listing_id"]: (row["property_type"], row["property_type_source"])
+        for row in rows
+    }
+    assert by_id == {
+        "flat-1": ("flat", "mieszkania"),
+        "house-1": ("house", "domy"),
+        "room-1": ("room", "pokoje"),
+        "other-1": ("unknown", "lokale"),
+    }
 
 
 def test_collect_search_rows_deduplication() -> None:
@@ -100,6 +154,8 @@ def test_collect_search_rows_deduplication() -> None:
         )
 
         assert len(rows) == 1
+        assert rows[0]["property_type"] == "flat"
+        assert rows[0]["property_type_source"] == "mieszkania"
 
 
 def test_run_olx_mode_to_motherduck() -> None:

@@ -8,6 +8,7 @@ import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from domus_dweller.sinks.motherduck import load_rows_to_motherduck
+from domus_dweller.sources.olx.orchestrator import canonical_property_type
 from domus_dweller.sources.olx.parser import parse_search_results
 
 OLX_BASE_URL = "https://www.olx.pl/nieruchomosci"
@@ -92,6 +93,7 @@ def _collect_search_rows(
         for city in cities:
             for property_type in property_types:
                 seed = f"{property_type}_{city}"
+                canonical = canonical_property_type(property_type)
                 print(f"[olx:{mode}] Seed {seed}")
                 for page in range(1, pages + 1):
                     url = _build_search_url(
@@ -116,11 +118,14 @@ def _collect_search_rows(
 
                     added = 0
                     for row in parsed:
-                        listing_id = str(row.get("source_listing_id", "")).strip()
+                        listing_id = str(row.get("source_listing_id") or "").strip()
                         if not listing_id or listing_id in seen_ids:
                             continue
                         seen_ids.add(listing_id)
-                        rows.append(row)
+                        stamped_row = dict(row)
+                        stamped_row["property_type"] = canonical
+                        stamped_row["property_type_source"] = property_type
+                        rows.append(stamped_row)
                         added += 1
                     print(f"[olx:{mode}] Parsed {len(parsed)} rows ({added} new)")
 

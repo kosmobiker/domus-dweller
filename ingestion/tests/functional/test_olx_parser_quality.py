@@ -10,6 +10,7 @@ from domus_dweller.sources.olx.parser import (
     _extract_rooms_from_text,
     _extract_yes_no,
     _seller_segment_from_text,
+    parse_detail_page,
     parse_search_results,
 )
 
@@ -674,3 +675,258 @@ def test_given_street_name_or_ambiguous_text_when_parsing_then_district_remains_
     listings = parse_search_results(raw_html)
     assert len(listings) == 1
     assert listings[0]["district"] is None
+
+
+def test_given_thousands_separator_in_area_when_extracting_then_parsed_as_integer_area() -> None:
+    assert _extract_area_sqm("1.200 m²") == 1200.0
+    assert _extract_area_sqm("1 200 m²") == 1200.0
+    assert _extract_area_sqm("45,50 m²") == 45.5
+    assert _extract_area_sqm("50 m²") == 50.0
+
+
+def test_given_parking_param_when_parsing_detail_then_yes_no_is_respected() -> None:
+    def _detail_html(parking_value: str) -> str:
+        return f"""
+        <html><body>
+          <div data-cy="ad_description">Opis</div>
+          <p data-nx-name="P3">Parking: {parking_value}</p>
+        </body></html>
+        """
+
+    assert parse_detail_page(_detail_html("nie"))["parking"] is False
+    assert parse_detail_page(_detail_html("Nie"))["parking"] is False
+    assert parse_detail_page(_detail_html("brak"))["parking"] is False
+    assert parse_detail_page(_detail_html("tak"))["parking"] is True
+    assert parse_detail_page(_detail_html("w garażu"))["parking"] is True
+    assert parse_detail_page("<html><body></body></html>")["parking"] is None
+
+
+def test_given_prerendered_isbusiness_when_card_text_is_private_then_seller_wins() -> None:
+    state_dict = {
+        "listing": {
+            "listing": {
+                "ads": [
+                    {
+                        "id": 424242,
+                        "url": "https://www.olx.pl/d/oferta/mieszkanie-CID3-ID424242.html",
+                        "title": "Mieszkanie",
+                        "isBusiness": True,
+                    }
+                ]
+            }
+        }
+    }
+    state_json = json.dumps(state_dict).replace('"', '\\"')
+    raw_html = f"""
+    <html><body>
+      <div data-cy="l-card" id="424242">
+        <a data-testid="card-title-link" href="/d/oferta/mieszkanie-CID3-ID424242.html">
+          <h4>Mieszkanie prywatne</h4>
+        </a>
+        <p>Osoba prywatna</p>
+      </div>
+      <script>
+        window.__PRERENDERED_STATE__ = "{state_json}";
+      </script>
+    </body></html>
+    """
+
+    listings = parse_search_results(raw_html)
+
+    assert len(listings) == 1
+    assert listings[0]["seller_segment"] == "professional"
+
+
+def test_given_page_city_and_listing_location_when_parsing_then_listing_location_wins() -> None:
+    breadcrumb = {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+            {"name": "Wynajem - Małopolskie"},
+            {"name": "Wynajem - Wieliczka"},
+        ],
+    }
+    state_dict = {
+        "listing": {
+            "listing": {
+                "ads": [
+                    {
+                        "id": 515151,
+                        "url": "https://www.olx.pl/d/oferta/mieszkanie-CID3-ID515151.html",
+                        "location": {
+                            "cityName": "Kraków",
+                            "districtName": "Podgórze",
+                            "pathName": "Małopolskie, Kraków, Podgórze",
+                        },
+                    }
+                ]
+            }
+        }
+    }
+    state_json = json.dumps(state_dict).replace('"', '\\"')
+    raw_html = f"""
+    <html><body>
+      <script type="application/ld+json">{json.dumps(breadcrumb)}</script>
+      <div data-cy="l-card" id="515151">
+        <a data-testid="card-title-link" href="/d/oferta/mieszkanie-CID3-ID515151.html">
+          <h4>Mieszkanie</h4>
+        </a>
+      </div>
+      <script>
+        window.__PRERENDERED_STATE__ = "{state_json}";
+      </script>
+    </body></html>
+    """
+
+    listings = parse_search_results(raw_html)
+
+    assert len(listings) == 1
+    assert listings[0]["city"] == "Kraków"
+    assert listings[0]["district"] == "Podgórze"
+
+
+def test_given_malformed_prerendered_state_when_parsing_then_no_crash() -> None:
+    for state in ('{"listing": ["odd"]}', '{"listing": {"listing": {"ads": "odd"}}}'):
+        escaped = state.replace('"', '\\"')
+        raw_html = f"""
+        <html><body>
+          <div data-cy="l-card" id="777">
+            <a data-testid="card-title-link" href="/d/oferta/x-CID3-ID777.html">
+              <h4>Mieszkanie</h4>
+            </a>
+          </div>
+          <script>window.__PRERENDERED_STATE__ = "{escaped}";</script>
+        </body></html>
+        """
+        listings = parse_search_results(raw_html)
+        assert len(listings) == 1
+        assert listings[0]["source_listing_id"] == "olx-777"
+
+
+def test_given_escaped_quotes_and_polish_utf8_in_prerendered_state_when_parsing_then_intact() -> (
+    None
+):
+    state_dict = {
+        "ad": {
+            "ad": {
+                "isBusiness": False,
+                "description": 'Mieszkanie "jak nowe"; żółty kolor, Kraków łódź',
+                "location": {
+                    "cityName": "Kraków",
+                    "districtName": "Dębniki",
+                    "pathName": "Małopolskie, Kraków, Dębniki",
+                },
+                "map": {"lat": 50.03, "lon": 19.91},
+            }
+        }
+    }
+    state_json = json.dumps(json.dumps(state_dict, ensure_ascii=False))
+    raw_html = f"""
+    <html><body>
+      <script type="application/ld+json">
+        {{"@type": "Product", "description": "Mieszkanie \\"jak nowe\\"; żółty kolor"}}
+      </script>
+      <script>window.__PRERENDERED_STATE__ = {state_json}</script>
+    </body></html>
+    """
+
+    details = parse_detail_page(raw_html)
+
+    assert details["city"] == "Kraków"
+    assert details["district"] == "Dębniki"
+    assert details["latitude"] == 50.03
+    assert details["longitude"] == 19.91
+    assert details["seller_segment"] == "private"
+
+
+def test_given_js_single_quote_escape_and_utf8_in_prerendered_state_then_no_mojibake() -> None:
+    payload = (
+        '{\\"ad\\": {\\"ad\\": {\\"location\\": '
+        '{\\"cityName\\": \\"Kraków\\", \\"districtName\\": \\"Łagiewniki-Borek Fałęcki\\"}, '
+        '\\"note\\": \\"olx\\\'s\\"}}}'
+    )
+    raw_html = f"""
+    <html><body>
+      <script>
+        window.__PRERENDERED_STATE__ = "{payload}"
+      </script>
+    </body></html>
+    """
+    details = parse_detail_page(raw_html)
+    assert details["city"] == "Kraków"
+    assert details["district"] == "Łagiewniki-Borek Fałęcki"
+
+
+def test_given_parking_and_area_edge_cases_when_parsing_then_normalized_safely() -> None:
+    assert _extract_area_sqm("1.200,50 m²") == 1200.5
+    assert _extract_area_sqm("1 200 000 m²") == 1200000.0
+    assert _extract_yes_no(" tak ") is True
+    assert _extract_yes_no("   ") is None
+    assert _extract_yes_no("niezadaszony") is None
+
+    def _parking_html(val: str) -> str:
+        return f"<html><body><p data-nx-name='P3'>Parking: {val}</p></body></html>"
+
+    assert parse_detail_page(_parking_html("   "))["parking"] is None
+    assert parse_detail_page(_parking_html("niezadaszony"))["parking"] is True
+    assert parse_detail_page(_parking_html("brak miejsca"))["parking"] is False
+
+
+def test_given_jsonld_page_city_and_prerendered_city_then_listing_city_wins() -> None:
+    breadcrumb = {
+        "@type": "BreadcrumbList",
+        "itemListElement": [{"name": "Wynajem - Wieliczka"}],
+    }
+    offers = {
+        "@type": "Product",
+        "offers": {
+            "@type": "AggregateOffer",
+            "offers": [
+                {
+                    "@type": "Offer",
+                    "name": "Mieszkanie",
+                    "url": "https://www.olx.pl/d/oferta/mieszkanie-CID3-ID616161.html",
+                    "price": 2800,
+                    "priceCurrency": "PLN",
+                }
+            ],
+        },
+    }
+    state_dict = {
+        "listing": {
+            "listing": {
+                "ads": [
+                    {
+                        "id": 616161,
+                        "url": "https://www.olx.pl/d/oferta/mieszkanie-CID3-ID616161.html",
+                        "location": {
+                            "cityName": "Kraków",
+                            "districtName": "Bieżanów-Prokocim",
+                            "pathName": "Małopolskie, Kraków, Bieżanów-Prokocim",
+                        },
+                        "map": {"lat": True, "lon": 19.99},
+                    }
+                ]
+            }
+        }
+    }
+    state_json = json.dumps(json.dumps(state_dict))
+    raw_html = f"""
+    <html><body>
+      <script type="application/ld+json">{json.dumps(breadcrumb)}</script>
+      <script type="application/ld+json">{json.dumps(offers)}</script>
+      <div data-cy="l-card" id="616161">
+        <a data-testid="card-title-link" href="/d/oferta/mieszkanie-CID3-ID616161.html">
+          <h4>Mieszkanie</h4>
+        </a>
+      </div>
+      <script>window.__PRERENDERED_STATE__ = {state_json};</script>
+    </body></html>
+    """
+
+    listings = parse_search_results(raw_html)
+    assert len(listings) == 1
+    assert listings[0]["city"] == "Kraków"
+    assert listings[0]["municipality"] == "Kraków"
+    assert listings[0]["district"] == "Bieżanów-Prokocim"
+    assert listings[0]["latitude"] is None
+    assert listings[0]["longitude"] == 19.99
