@@ -86,7 +86,9 @@ jobs:
           fi
           uv run python - <<'PY'
           import json
+          import math
           import os
+          from collections import Counter
           from pathlib import Path
 
           run_date = os.environ["RUN_DATE"]
@@ -140,6 +142,94 @@ jobs:
                   ])
               else:
                   lines.append("All seeds completed with outcome `ok`.")
+
+          def _load_parsed_rows(path: Path) -> list[dict] | None:
+              if not path.exists():
+                  return None
+              try:
+                  payload = json.loads(path.read_text(encoding="utf-8"))
+              except Exception:
+                  return None
+              if not isinstance(payload, list):
+                  return None
+              return [row for row in payload if isinstance(row, dict)]
+
+          def _as_finite_float(val: object) -> float | None:
+              if isinstance(val, bool) or val is None:
+                  return None
+              try:
+                  num = float(val)
+              except (TypeError, ValueError):
+                  return None
+              return num if math.isfinite(num) else None
+
+          def _has_coords(row: dict) -> bool:
+              lat = _as_finite_float(row.get("latitude"))
+              lon = _as_finite_float(row.get("longitude"))
+              return lat is not None and lon is not None and not (lat == 0.0 and lon == 0.0)
+
+          def _has_meaningful_district(row: dict) -> bool:
+              dist = str(row.get("district") or "").strip()
+              return bool(dist) and dist != "Kraków"
+
+          def _is_room(row: dict) -> bool:
+              pt = str(row.get("property_type") or "").strip().lower()
+              pts = str(row.get("property_type_source") or "").strip().lower()
+              return pt == "room" or pts == "pokoje"
+
+          def _coverage_row(label: str, rows: list[dict]) -> str:
+              total = len(rows)
+              if total == 0:
+                  return f"| `{label}` | 0 | - | - | - | - | - | - | - |"
+              coords = sum(1 for r in rows if _has_coords(r))
+              district = sum(1 for r in rows if _has_meaningful_district(r))
+              area = sum(1 for r in rows if _as_finite_float(r.get("area_sqm")) is not None)
+              rooms = sum(1 for r in rows if _as_finite_float(r.get("rooms")) is not None)
+              seller_counts: Counter[str] = Counter()
+              city_counts: Counter[str] = Counter()
+              krakow = 0
+              for r in rows:
+                  seg = str(r.get("seller_segment") or "").strip().lower()
+                  if seg not in {"private", "professional"}:
+                      seg = "unknown"
+                  seller_counts[seg] += 1
+                  city_raw = str(r.get("city") or "").strip()
+                  if city_raw.casefold() in {"kraków", "krakow"}:
+                      krakow += 1
+                  city_counts[city_raw or "(null)"] += 1
+              seller_str = (
+                  f"{seller_counts['private'] / total:.1%}/"
+                  f"{seller_counts['professional'] / total:.1%}/"
+                  f"{seller_counts['unknown'] / total:.1%}"
+              )
+              top_cities = ", ".join(
+                  f"{c.replace('|', '/')} ({cnt:,}, {cnt / total:.1%})"
+                  for c, cnt in city_counts.most_common(5)
+              )
+              return (
+                  f"| `{label}` | {total:,} | {coords / total:.1%} | {district / total:.1%} | "
+                  f"{area / total:.1%} | {rooms / total:.1%} | {seller_str} | "
+                  f"{krakow / total:.1%} | {top_cities} |"
+              )
+
+          rent_rows = _load_parsed_rows(parsed_dir / "olx_rent_all.json")
+          sale_rows = _load_parsed_rows(parsed_dir / "olx_sale_all.json")
+          lines.extend(["", "### Parsed Coverage & City Scope", ""])
+          if rent_rows is None and sale_rows is None:
+              lines.append(
+                  f"No `olx_rent_all.json` or `olx_sale_all.json` found under `{parsed_dir}`."
+              )
+          else:
+              rent_list = rent_rows or []
+              sale_list = sale_rows or []
+              lines.extend([
+                  "| Scope | Count | Coords % | District % | Area % | Rooms % "
+                  "| Seller (priv/prof/unk) | Kraków % | Top 5 Cities |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |",
+                  _coverage_row("rent (all)", rent_list),
+                  _coverage_row("rent (non-room)", [r for r in rent_list if not _is_room(r)]),
+                  _coverage_row("sale", sale_list),
+              ])
 
           with summary_path.open("a", encoding="utf-8") as fh:
               fh.write("\n".join(lines) + "\n")
@@ -209,3 +299,198 @@ jobs:
 
       - name: Sync to Silver
         run: make silver-sync MD_DATABASE=${{ env.MD_DATABASE }}
+
+      - name: Check Silver freshness & coverage
+        env:
+          RUN_DATE: ${{ needs.parse.outputs.run_date }}
+          MD_DATABASE: ${{ env.MD_DATABASE }}
+        run: |
+          uv run python - <<'PY'
+          import os
+          import sys
+          from datetime import date, datetime, timedelta
+          from pathlib import Path
+
+          import duckdb
+
+          run_date_str = os.environ.get("RUN_DATE", "").strip()
+          if not run_date_str:
+              print("::error::RUN_DATE environment variable is not set", file=sys.stderr)
+              sys.exit(1)
+
+          run_date = date.fromisoformat(run_date_str)
+          min_fresh_date = run_date - timedelta(days=1)
+          md_database = os.environ.get("MD_DATABASE") or "my_db"
+          token = os.environ.get("MOTHERDUCK_TOKEN", "").strip()
+          if not token:
+              print("::error::MOTHERDUCK_TOKEN is not set", file=sys.stderr)
+              sys.exit(1)
+
+          def _as_date(val: object) -> date | None:
+              if val is None:
+                  return None
+              if isinstance(val, datetime):
+                  return val.date()
+              if isinstance(val, date):
+                  return val
+              return date.fromisoformat(str(val)[:10])
+
+          con = duckdb.connect(f"md:{md_database}?token={token}")
+          try:
+              freshness_rows: list[tuple[str, str, str]] = []
+              stale_errors: list[str] = []
+              for table_name in ("bronze.rent_bronze", "bronze.sale_bronze"):
+                  row = con.execute(f"SELECT MAX(snapshot_date) FROM {table_name}").fetchone()
+                  max_dt = _as_date(row[0] if row else None)
+                  max_str = max_dt.isoformat() if max_dt else "NULL"
+                  if max_dt is None:
+                      status = "FAIL (empty)"
+                      stale_errors.append(
+                          f"{table_name} has no snapshot_date rows (expected >= {run_date_str})"
+                      )
+                  elif max_dt < min_fresh_date:
+                      status = f"FAIL (stale < {min_fresh_date.isoformat()})"
+                      stale_errors.append(
+                          f"{table_name} MAX(snapshot_date)={max_str} < "
+                          f"{min_fresh_date.isoformat()} (RUN_DATE={run_date_str})"
+                      )
+                  elif max_dt < run_date:
+                      status = f"WARN (1d lag vs {run_date_str})"
+                      print(
+                          f"::warning::{table_name} MAX(snapshot_date)={max_str} "
+                          f"is behind RUN_DATE={run_date_str}"
+                      )
+                  else:
+                      status = "OK"
+                  freshness_rows.append((table_name, max_str, status))
+
+              coverage_sql = """
+              WITH base AS (
+                  SELECT
+                      mode,
+                      property_type,
+                      (
+                          latitude IS NOT NULL
+                          AND longitude IS NOT NULL
+                          AND latitude BETWEEN 49.5 AND 50.5
+                          AND longitude BETWEEN 19.3 AND 20.6
+                          AND NOT (latitude = 0.0 AND longitude = 0.0)
+                      ) AS has_coords,
+                      (NULLIF(NULLIF(TRIM(district), ''), 'Kraków') IS NOT NULL) AS has_district,
+                      (area_sqm IS NOT NULL) AS has_area,
+                      (rooms IS NOT NULL) AS has_rooms,
+                      COALESCE(NULLIF(LOWER(TRIM(seller_segment)), ''), 'unknown') AS seller_seg
+                  FROM silver.listing_current
+              ),
+              scoped AS (
+                  SELECT 'rent (all)' AS scope, 1 AS sort_order, *
+                  FROM base
+                  WHERE mode = 'rent'
+                  UNION ALL
+                  SELECT 'rent (flat+house)' AS scope, 2 AS sort_order, *
+                  FROM base
+                  WHERE mode = 'rent' AND property_type IN ('flat', 'house')
+                  UNION ALL
+                  SELECT 'sale' AS scope, 3 AS sort_order, *
+                  FROM base
+                  WHERE mode = 'sale'
+              ),
+              agg AS (
+                  SELECT
+                      scope,
+                      COUNT(*) AS active_count,
+                      100.0 * AVG(has_coords::INT) AS coords_pct,
+                      100.0 * AVG(has_district::INT) AS district_pct,
+                      100.0 * AVG(has_area::INT) AS area_pct,
+                      100.0 * AVG(has_rooms::INT) AS rooms_pct,
+                      100.0 * AVG((seller_seg = 'private')::INT) AS priv_pct,
+                      100.0 * AVG((seller_seg = 'professional')::INT) AS prof_pct,
+                      100.0 * AVG((seller_seg NOT IN ('private', 'professional'))::INT) AS unk_pct
+                  FROM scoped
+                  GROUP BY scope
+              )
+              SELECT
+                  s.scope,
+                  COALESCE(a.active_count, 0) AS active_count,
+                  a.coords_pct,
+                  a.district_pct,
+                  a.area_pct,
+                  a.rooms_pct,
+                  a.priv_pct,
+                  a.prof_pct,
+                  a.unk_pct
+              FROM (VALUES ('rent (all)', 1), ('rent (flat+house)', 2), ('sale', 3)) AS s(scope, sort_order)
+              LEFT JOIN agg a ON s.scope = a.scope
+              ORDER BY s.sort_order
+              """
+              cov_rows = con.execute(coverage_sql).fetchall()
+          finally:
+              con.close()
+
+          def _fmt_pct(val: float | None) -> str:
+              return f"{val:.1f}%" if val is not None else "-"
+
+          lines = [
+              f"## Silver Coverage & Freshness ({run_date_str})",
+              "",
+              "| Bronze Table | Max Snapshot Date | Freshness Status |",
+              "| --- | --- | --- |",
+          ]
+          for table_name, max_str, status in freshness_rows:
+              lines.append(f"| `{table_name}` | `{max_str}` | {status} |")
+
+          lines.extend([
+              "",
+              "| Scope | Active | Coords % | District % | Area % | Rooms % | Seller (priv/prof/unk) |",
+              "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+          ])
+
+          for (
+              scope,
+              active_cnt,
+              coords_pct,
+              district_pct,
+              area_pct,
+              rooms_pct,
+              priv_pct,
+              prof_pct,
+              unk_pct,
+          ) in cov_rows:
+              seller_str = (
+                  "-"
+                  if active_cnt == 0
+                  else f"{_fmt_pct(priv_pct)}/{_fmt_pct(prof_pct)}/{_fmt_pct(unk_pct)}"
+              )
+              lines.append(
+                  f"| `{scope}` | {active_cnt:,} | {_fmt_pct(coords_pct)} | "
+                  f"{_fmt_pct(district_pct)} | {_fmt_pct(area_pct)} | {_fmt_pct(rooms_pct)} | "
+                  f"{seller_str} |"
+              )
+              if scope in {"rent (flat+house)", "sale"}:
+                  if active_cnt == 0:
+                      print(f"::warning::Silver coverage check: `{scope}` has 0 active rows")
+                  else:
+                      if coords_pct is not None and coords_pct < 85.0:
+                          print(
+                              f"::warning::Silver `{scope}` coordinates coverage is "
+                              f"{coords_pct:.1f}% (< 85.0% target)"
+                          )
+                      if district_pct is not None and district_pct < 80.0:
+                          print(
+                              f"::warning::Silver `{scope}` meaningful district coverage is "
+                              f"{district_pct:.1f}% (< 80.0% target)"
+                          )
+
+          report = "\n".join(lines) + "\n"
+          print(report)
+
+          summary_env = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+          if summary_env:
+              with Path(summary_env).open("a", encoding="utf-8") as fh:
+                  fh.write(report)
+
+          if stale_errors:
+              for err in stale_errors:
+                  print(f"::error::Bronze freshness check failed: {err}", file=sys.stderr)
+              sys.exit(1)
+          PY

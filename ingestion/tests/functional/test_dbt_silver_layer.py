@@ -178,26 +178,20 @@ def test_dbt_silver_layer(tmp_path):
     # 1. Setup Bronze
     bootstrap_motherduck(database=db_path, token="local")
 
-    # 2. Insert realistic data into Bronze (Days 1-3)
-    con = duckdb.connect(db_path)
-    _insert_bronze_row(con, "123", "rent", "2026-07-01", REALISTIC_RENT_JSON_DAY1)
-    _insert_bronze_row(con, "123", "rent", "2026-07-02", REALISTIC_RENT_JSON_DAY2)
-    _insert_bronze_row(con, "123", "rent", "2026-07-03", REALISTIC_RENT_JSON_DAY3)
-    con.close()
-
-    # 3. Seed history
-    env = os.environ.copy()
-    env["DEV_DB"] = db_path
+    # 2. Build Days 1-3 incrementally via dbt (replaces legacy seed_silver_history macro)
+    env = _dbt_env(db_path)
     cwd = _isolated_transform(tmp_path)
-    subprocess.run(["uv", "run", "dbt", "deps"], check=True, cwd=cwd, env=env)
-    subprocess.run(
-        ["uv", "run", "dbt", "run-operation", "seed_silver_history", "--target", "dev"],
-        check=True,
-        cwd=cwd,
-        env=env,
-    )
+    for day, payload in (
+        ("2026-07-01", REALISTIC_RENT_JSON_DAY1),
+        ("2026-07-02", REALISTIC_RENT_JSON_DAY2),
+        ("2026-07-03", REALISTIC_RENT_JSON_DAY3),
+    ):
+        con = duckdb.connect(db_path)
+        _insert_bronze_row(con, "123", "rent", day, payload)
+        con.close()
+        _run_dbt_build(cwd, env)
 
-    # Verify initial seeding works
+    # Verify initial incremental builds work
     con = duckdb.connect(db_path)
     versions = con.execute(
         "SELECT * FROM silver.listing_versions ORDER BY dbt_valid_from"
@@ -1629,3 +1623,397 @@ def test_silver_upgraded_table_null_property_type_is_backfilled_in_current(tmp_p
         "present-today-1": "flat",
         "present-today-2": "room",
     }
+
+
+def test_silver_two_day_window_prevents_scd_churn_and_enriches_missed_day(tmp_path):
+    """Verify 2-day staging window prevents 1-day SCD flicker and enriches missed-day listings."""
+    db_path = str(tmp_path / "test_two_day_scd.duckdb")
+    bootstrap_motherduck(database=db_path, token="local")
+
+    stay_ids = [f"stay-{i}" for i in range(1, 5)]
+    base_missed_payload = _minimal_payload(
+        "Mieszkanie bez szczegółów",
+        property_type="flat",
+        building_type=None,
+        latitude=None,
+        longitude=None,
+    )
+
+    # Days 1-3: 6 listings each day (trailing 7d median = 6 once prior_days >= 3).
+    con = duckdb.connect(db_path)
+    for day in ("2026-10-01", "2026-10-02", "2026-10-03"):
+        for stay_id in stay_ids:
+            _insert_bronze_row(con, stay_id, "rent", day, _minimal_payload(f"Stay {stay_id}"))
+        _insert_bronze_row(con, "miss-enrich", "rent", day, base_missed_payload)
+        _insert_bronze_row(con, "miss-flicker", "rent", day, base_missed_payload)
+    con.close()
+
+    env = _dbt_env(db_path)
+    cwd = _isolated_transform(tmp_path)
+    _run_dbt_build(cwd, env)
+
+    con = duckdb.connect(db_path)
+    day3_versions = con.execute(
+        "SELECT source_listing_id, dbt_valid_to FROM silver.listing_versions "
+        "WHERE source_listing_id IN ('miss-enrich', 'miss-flicker') ORDER BY source_listing_id"
+    ).fetchall()
+    con.close()
+    assert day3_versions == [("miss-enrich", None), ("miss-flicker", None)]
+
+    # Day 4 (healthy >=60%, 4/6 = 66.7%): miss-enrich and miss-flicker are absent from rent_bronze,
+    # and detail enrichment arrives for miss-enrich before dbt build.
+    con = duckdb.connect(db_path)
+    for stay_id in stay_ids:
+        _insert_bronze_row(con, stay_id, "rent", "2026-10-04", _minimal_payload(f"Stay {stay_id}"))
+    _insert_detail_row(
+        con,
+        "miss-enrich",
+        "rent",
+        json.dumps(
+            {
+                "latitude": 50.075,
+                "longitude": 19.925,
+                "building_type": "Kamienica",
+            }
+        ),
+        fetched_at="2026-10-04 12:00:00",
+        fetch_status="ok",
+    )
+    con.close()
+
+    _run_dbt_build(cwd, env)
+
+    con = duckdb.connect(db_path)
+    flicker_day4 = con.execute(
+        "SELECT COUNT(*), MAX(CASE WHEN dbt_valid_to IS NULL THEN 1 ELSE 0 END) "
+        "FROM silver.listing_versions WHERE source_listing_id = 'miss-flicker'"
+    ).fetchone()
+    enrich_day4_version = con.execute(
+        "SELECT latitude, longitude, building_type, dbt_valid_to "
+        "FROM silver.listing_versions WHERE source_listing_id = 'miss-enrich' "
+        "ORDER BY dbt_valid_from DESC LIMIT 1"
+    ).fetchone()
+    enrich_day4_current = con.execute(
+        "SELECT latitude, longitude, building_type "
+        "FROM silver.listing_current WHERE source_listing_id = 'miss-enrich'"
+    ).fetchone()
+    ident_day4 = dict(
+        con.execute(
+            "SELECT source_listing_id, is_active FROM silver.listing_identity "
+            "WHERE source_listing_id IN ('miss-enrich', 'miss-flicker')"
+        ).fetchall()
+    )
+    con.close()
+
+    assert flicker_day4 == (1, 1), "Single missed day must keep listing_versions row open"
+    assert enrich_day4_version == (50.075, 19.925, "Kamienica", None)
+    assert enrich_day4_current == (50.075, 19.925, "Kamienica")
+    assert ident_day4 == {"miss-enrich": True, "miss-flicker": True}
+
+    # Day 5 (healthy >=60%, 5/6 = 83.3%): miss-flicker reappears unchanged;
+    # miss-enrich remains missing for a 2nd consecutive healthy day -> delisted.
+    con = duckdb.connect(db_path)
+    for stay_id in stay_ids:
+        _insert_bronze_row(con, stay_id, "rent", "2026-10-05", _minimal_payload(f"Stay {stay_id}"))
+    _insert_bronze_row(con, "miss-flicker", "rent", "2026-10-05", base_missed_payload)
+    con.close()
+
+    _run_dbt_build(cwd, env)
+
+    con = duckdb.connect(db_path)
+    flicker_day5 = con.execute(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE dbt_valid_to IS NULL) "
+        "FROM silver.listing_versions WHERE source_listing_id = 'miss-flicker'"
+    ).fetchone()
+    enrich_day5_latest_valid_to = con.execute(
+        "SELECT dbt_valid_to FROM silver.listing_versions "
+        "WHERE source_listing_id = 'miss-enrich' ORDER BY dbt_valid_from DESC LIMIT 1"
+    ).fetchone()[0]
+    enrich_day5_ident = con.execute(
+        "SELECT is_active, delisted_at FROM silver.listing_identity "
+        "WHERE source_listing_id = 'miss-enrich'"
+    ).fetchone()
+    enrich_day5_current = con.execute(
+        "SELECT COUNT(*) FROM silver.listing_current WHERE source_listing_id = 'miss-enrich'"
+    ).fetchone()[0]
+    con.close()
+
+    assert flicker_day5 == (1, 1), (
+        "Reappearing after 1 missed day must not create duplicate SCD row"
+    )
+    assert enrich_day5_latest_valid_to is not None, "2 missed healthy days must close SCD version"
+    assert enrich_day5_ident[0] is False and enrich_day5_ident[1] is not None
+    assert enrich_day5_current == 0
+
+
+def test_silver_two_day_window_prefers_latest_snapshot_over_richness(tmp_path):
+    """Verify snapshot_date DESC outranks richness score across the 2-day window."""
+    db_path = str(tmp_path / "test_snapshot_priority.duckdb")
+    bootstrap_motherduck(database=db_path, token="local")
+
+    richer_rent = json.dumps(
+        {
+            "title": "Mieszkanie bogatsze D1",
+            "property_type": "flat",
+            "price_total": 3000,
+            "currency": "PLN",
+            "area_sqm": 55.0,
+            "rooms": 2,
+            "floor": "3",
+            "building_type": "Blok",
+            "city": "Kraków",
+            "district": "Krowodrza",
+            "latitude": 50.075,
+            "longitude": 19.925,
+            "seller_segment": "private",
+        }
+    )
+    sparser_rent_day2 = json.dumps(
+        {
+            "title": "Mieszkanie nowsze D2",
+            "property_type": "flat",
+            "price_total": 2800,
+            "currency": "PLN",
+            "city": "Kraków",
+            "seller_segment": "unknown",
+        }
+    )
+    richer_sale = json.dumps(
+        {
+            "title": "Dom bogatszy D1",
+            "property_type": "house",
+            "price_total": 800000,
+            "currency": "PLN",
+            "area_sqm": 140.0,
+            "rooms": 5,
+            "building_type": "Wolnostojący",
+            "city": "Kraków",
+            "district": "Dębniki",
+            "latitude": 50.03,
+            "longitude": 19.90,
+            "seller_segment": "private",
+        }
+    )
+    sparser_sale_day2 = json.dumps(
+        {
+            "title": "Dom nowszy D2",
+            "property_type": "house",
+            "price_total": 760000,
+            "currency": "PLN",
+            "city": "Kraków",
+            "seller_segment": "unknown",
+        }
+    )
+
+    con = duckdb.connect(db_path)
+    # Day 1: richer rows + carry-over rows + anchor rows
+    _insert_bronze_row(con, "rent-latest", "rent", "2026-10-01", richer_rent, table="rent_bronze")
+    _insert_bronze_row(
+        con,
+        "rent-carry",
+        "rent",
+        "2026-10-01",
+        _minimal_payload("Rent carry", price_total=3100),
+        table="rent_bronze",
+    )
+    _insert_bronze_row(
+        con, "rent-a1", "rent", "2026-10-01", _minimal_payload("Rent A1"), table="rent_bronze"
+    )
+    _insert_bronze_row(
+        con, "rent-a2", "rent", "2026-10-01", _minimal_payload("Rent A2"), table="rent_bronze"
+    )
+
+    _insert_bronze_row(con, "sale-latest", "sale", "2026-10-01", richer_sale, table="sale_bronze")
+    _insert_bronze_row(
+        con,
+        "sale-carry",
+        "sale",
+        "2026-10-01",
+        _minimal_payload("Sale carry", property_type="house", price_total=900000),
+        table="sale_bronze",
+    )
+    _insert_bronze_row(
+        con,
+        "sale-a1",
+        "sale",
+        "2026-10-01",
+        _minimal_payload("Sale A1", property_type="house", price_total=700000),
+        table="sale_bronze",
+    )
+    _insert_bronze_row(
+        con,
+        "sale-a2",
+        "sale",
+        "2026-10-01",
+        _minimal_payload("Sale A2", property_type="house", price_total=710000),
+        table="sale_bronze",
+    )
+    con.close()
+
+    env = _dbt_env(db_path)
+    cwd = _isolated_transform(tmp_path)
+    _run_dbt_build(cwd, env)
+
+    # Day 2: sparser lower-price rows for *-latest; *-carry absent
+    con = duckdb.connect(db_path)
+    _insert_bronze_row(
+        con, "rent-latest", "rent", "2026-10-02", sparser_rent_day2, table="rent_bronze"
+    )
+    _insert_bronze_row(
+        con, "rent-a1", "rent", "2026-10-02", _minimal_payload("Rent A1"), table="rent_bronze"
+    )
+    _insert_bronze_row(
+        con, "rent-a2", "rent", "2026-10-02", _minimal_payload("Rent A2"), table="rent_bronze"
+    )
+
+    _insert_bronze_row(
+        con, "sale-latest", "sale", "2026-10-02", sparser_sale_day2, table="sale_bronze"
+    )
+    _insert_bronze_row(
+        con,
+        "sale-a1",
+        "sale",
+        "2026-10-02",
+        _minimal_payload("Sale A1", property_type="house", price_total=700000),
+        table="sale_bronze",
+    )
+    _insert_bronze_row(
+        con,
+        "sale-a2",
+        "sale",
+        "2026-10-02",
+        _minimal_payload("Sale A2", property_type="house", price_total=710000),
+        table="sale_bronze",
+    )
+    con.close()
+
+    _run_dbt_build(cwd, env)
+
+    con = duckdb.connect(db_path)
+    staged = {
+        (row[0], row[1]): (row[2], row[3])
+        for row in con.execute(
+            "SELECT source_listing_id, mode, price_total, area_sqm FROM main.stg_bronze_listings"
+        ).fetchall()
+    }
+    current = {
+        (row[0], row[1]): (row[2], row[3])
+        for row in con.execute(
+            "SELECT source_listing_id, mode, price_total, area_sqm FROM silver.listing_current"
+        ).fetchall()
+    }
+    carry_open = con.execute(
+        "SELECT source_listing_id, dbt_valid_to FROM silver.listing_versions "
+        "WHERE source_listing_id IN ('rent-carry', 'sale-carry') ORDER BY source_listing_id"
+    ).fetchall()
+    con.close()
+
+    assert staged[("rent-latest", "rent")] == (2800.0, None)
+    assert current[("rent-latest", "rent")] == (2800.0, None)
+    assert staged[("sale-latest", "sale")] == (760000.0, None)
+    assert current[("sale-latest", "sale")] == (760000.0, None)
+    assert current[("rent-carry", "rent")][0] == 3100.0
+    assert current[("sale-carry", "sale")][0] == 900000.0
+    assert carry_open == [("rent-carry", None), ("sale-carry", None)]
+
+
+def test_silver_integrity_tests_and_non_room_area_null_scoping(tmp_path):
+    """Verify room NULL area_sqm does not warn while flat NULL area_sqm does, plus key tests."""
+    db_path = str(tmp_path / "test_area_scoping.duckdb")
+    bootstrap_motherduck(database=db_path, token="local")
+
+    con = duckdb.connect(db_path)
+    _insert_bronze_row(
+        con,
+        "room-no-area",
+        "rent",
+        "2026-10-01",
+        _minimal_payload("Pokój 1-osobowy", property_type="room", area_sqm=None, price_total=1200),
+        table="rent_bronze",
+    )
+    _insert_bronze_row(
+        con,
+        "flat-with-area",
+        "rent",
+        "2026-10-01",
+        _minimal_payload("Mieszkanie 2 pokoje", property_type="flat", area_sqm=50.0),
+        table="rent_bronze",
+    )
+    _insert_bronze_row(
+        con,
+        "house-with-area",
+        "sale",
+        "2026-10-01",
+        _minimal_payload(
+            "Dom jednorodzinny", property_type="house", area_sqm=140.0, price_total=950000
+        ),
+        table="sale_bronze",
+    )
+    con.close()
+
+    env = _dbt_env(db_path)
+    cwd = _isolated_transform(tmp_path)
+    _run_dbt_build(cwd, env)
+    _run_dbt_cmd(cwd, env, ["test", "--target", "dev", "--store-failures"])
+
+    run_results = json.loads((Path(cwd) / "target" / "run_results.json").read_text())
+    by_test = {
+        item["unique_id"].split(".")[2]: (item["status"], item["failures"])
+        for item in run_results["results"]
+    }
+    assert by_test["not_null_listing_current_area_sqm"] == ("pass", 0)
+    assert by_test["assert_listing_identity_unique_key"] == ("pass", 0)
+    assert by_test["assert_listing_current_unique_key"] == ("pass", 0)
+    assert by_test["assert_listing_current_active_identity"] == ("pass", 0)
+
+    # Day 2: add a flat with NULL area_sqm -> non-room area check must warn with 1 failure
+    con = duckdb.connect(db_path)
+    _insert_bronze_row(
+        con,
+        "room-no-area",
+        "rent",
+        "2026-10-02",
+        _minimal_payload("Pokój 1-osobowy", property_type="room", area_sqm=None, price_total=1200),
+        table="rent_bronze",
+    )
+    _insert_bronze_row(
+        con,
+        "flat-with-area",
+        "rent",
+        "2026-10-02",
+        _minimal_payload("Mieszkanie 2 pokoje", property_type="flat", area_sqm=50.0),
+        table="rent_bronze",
+    )
+    _insert_bronze_row(
+        con,
+        "flat-no-area",
+        "rent",
+        "2026-10-02",
+        _minimal_payload("Mieszkanie bez metrażu", property_type="flat", area_sqm=None),
+        table="rent_bronze",
+    )
+    _insert_bronze_row(
+        con,
+        "house-with-area",
+        "sale",
+        "2026-10-02",
+        _minimal_payload(
+            "Dom jednorodzinny", property_type="house", area_sqm=140.0, price_total=950000
+        ),
+        table="sale_bronze",
+    )
+    con.close()
+
+    build_res = _run_dbt_build(cwd, env)
+    assert build_res.returncode == 0
+    _run_dbt_cmd(cwd, env, ["test", "--target", "dev", "--store-failures"])
+
+    run_results_day2 = json.loads((Path(cwd) / "target" / "run_results.json").read_text())
+    by_test_day2 = {
+        item["unique_id"].split(".")[2]: (item["status"], item["failures"])
+        for item in run_results_day2["results"]
+    }
+    assert by_test_day2["not_null_listing_current_area_sqm"] == ("warn", 1)
+    assert by_test_day2["assert_listing_identity_unique_key"] == ("pass", 0)
+    assert by_test_day2["assert_listing_current_unique_key"] == ("pass", 0)
+    assert by_test_day2["assert_listing_current_active_identity"] == ("pass", 0)

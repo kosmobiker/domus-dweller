@@ -59,6 +59,7 @@ models:
           - not_null:
               config:
                 severity: warn
+                where: "property_type != 'room'"
       - name: city
         tests:
           - not_null:
@@ -76,8 +77,8 @@ snapshots:
     columns:
       - name: dbt_scd_id
         tests:
-          # Historical prod rows seeded by seed_silver_history share legacy non-unique IDs,
-          # while dbt snapshot rows are unique; warn rather than failing prod builds.
+          # Historical pre-2026-09-19 prod rows in my_db (from retired one-time backfill)
+          # share legacy non-unique IDs, while dbt snapshot rows are unique; warn rather than failing prod builds.
           - unique:
               config:
                 severity: warn

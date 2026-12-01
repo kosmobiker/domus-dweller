@@ -115,7 +115,7 @@ Post-merge `master` (`silver-sync` + local `make enrich-local` + live `eda_mothe
 - [x] Stamp `seed.property_type` on every row in `_crawl_seed`.
 - [x] Add `property_type` to staging, the snapshot `check_cols`, and `schema.yml`.
 - [x] Backfill history via title heuristics and category fallback; leave unresolved rows `unknown`.
-- [ ] Decide `pokoje`: recommended exclude from Gold v1, keep in Silver flagged.
+- [x] Decide `pokoje`: confirmed exclude from Gold v1, keep in Silver flagged.
 
 ### Idempotency
 - [x] Delete `(source, snapshot_date)` before insert, inside a transaction.
@@ -150,8 +150,8 @@ Post-merge `master` (`silver-sync` + local `make enrich-local` + live `eda_mothe
 - [x] Soften `listing_current.price_total` from error to warn, or filter null-price rows.
 
 ### Geographic scope & enrichment join
-- [ ] Disambiguate OLX `/zabierzow/` and `/zielonki/` search slugs (or constrain Kraków bbox/powiat) to stop ~100–200 km spillover (`Opole`, `Tarnów`, `Mielec`, `Rybnik`).
-- [ ] Join `bronze.listing_details` across the full 2-day `is_active` window in `stg_bronze_listings.sql` (not only `snapshot_date = max_date`) so prior-day active listings pick up local enrichment.
+- [x] Eliminate OLX `expansionListing` scraping + `/zabierzow/`/`/zielonki/` slug collisions via `krakow/?search[dist]=30` (`DEFAULT_CITIES = ["krakow"]`, `DEFAULT_DIST_KM = 30`), scoping `parser.py` to the primary `[data-testid='listing-grid']`, and capturing OLX-hosted syndicated ads via `ad["url"]` (`Option 1A + 2A`).
+- [x] Join `bronze.listing_details` across the full 2-day healthy `is_active` window in `stg_bronze_listings.sql` (with `snapshot_date DESC` priority before richness tie-breakers) so prior-day active listings pick up local enrichment without SCD flicker.
 
 ## P1 — Gold / Analytics
 
@@ -165,26 +165,25 @@ Post-merge `master` (`silver-sync` + local `make enrich-local` + live `eda_mothe
 - [ ] Add `rent_total_monthly = price_total + COALESCE(rent_additional, 0)`.
 - [ ] `bronze.ingest_runs` per mode: seeds, pages, rows parsed/inserted, duration,
   errors, detail coverage.
-- [ ] GHA job summary with counts and null rates for price/area/district/coords
-  (crawl & saturation summary is now in `$GITHUB_STEP_SUMMARY`; null rates remain TODO).
-- [ ] Freshness guard: fail if `MAX(snapshot_date) < current_date - 1`.
-- [ ] Coverage SLI: alert when detail coverage on active listings falls below threshold.
+- [x] GHA job summary with counts and null rates for price/area/district/coords (`$GITHUB_STEP_SUMMARY` now includes `Parsed Coverage & City Scope` and `Silver Coverage & Freshness`).
+- [x] Freshness guard: fail if `MAX(snapshot_date) < current_date - 1` (enforced in `daily-olx-motherduck.yml` `Check Silver freshness & coverage`).
+- [x] Coverage SLI: alert when detail coverage on active listings falls below threshold (`::warning::` annotations in `Check Silver freshness & coverage` when non-room rent or sale coords <85% or district <80%).
 - [x] Add `timeout-minutes`; make seed failures exit non-zero (`parse: 90`, `sink: 15`,
   `silver: 20` in `daily-olx-motherduck.yml`; `orchestrator.py` exits 1 when all seeds
   in a mode hit `fetch_error`).
 - [ ] Replace the four copies of district/city rules with one `geo_areas` dbt seed and
   one Python loader.
-- [ ] Add `unique` tests on `(source, source_listing_id, mode)` and `dbt_scd_id`;
+- [x] Add `unique` tests on `(source, source_listing_id, mode)` and `dbt_scd_id`;
   relationships between identity, current, and versions (`listing_versions.dbt_scd_id`
-  `unique` warn + `not_null` error added in `schema.yml`; `(source, source_listing_id,
-  mode)` `unique` and cross-model `relationships` remain TODO).
+  `unique` warn + `not_null` error in `schema.yml`; singular SQL tests in `transform/tests/`
+  verify `(source, source_listing_id, mode)` uniqueness on `listing_identity`/`listing_current`
+  and active-identity referential integrity).
 - [ ] Expose already-collected fields (`furnished`, `elevator`, `pets_allowed`,
   `room_type`, `preferred_tenants`, `land_area_sqm`) in staging.
 
 ## P2 — Cleanup
 
-- [ ] Remove or rename `transform/macros/seed_silver_history.sql`; it can replace the
-  real snapshot table (its `dbt_scd_id` MD5 hash fix is in place, macro still exists).
+- [x] Remove `transform/macros/seed_silver_history.sql`; retired to prevent overwriting `silver.listing_versions`.
 - [ ] Remove legacy `fetch.py` / `fetch_search.py` / `ingest_motherduck.py` duplicate
   fetch paths; keep one fetcher.
 - [ ] Add a canonical Pydantic record and a `SourceAdapter` protocol.

@@ -53,6 +53,68 @@ def _sample_page_html(listing_ids: list[str]) -> str:
     """
 
 
+def _sample_page_html_with_metadata(
+    organic_ids: list[str],
+    *,
+    promoted_ids: list[str] | None = None,
+    total_elements: int | None = None,
+    visible_elements: int | None = None,
+    total_pages: int | None = None,
+    page_number: int = 1,
+    has_next: bool | None = None,
+) -> str:
+    promoted = promoted_ids or []
+    cards_html = ""
+    ads: list[dict] = []
+
+    for is_promoted, lid in [
+        *((True, pid) for pid in promoted),
+        *((False, oid) for oid in organic_ids),
+    ]:
+        cards_html += f"""
+        <article data-cy="l-card" data-id="olx-{lid}">
+          <a data-testid="card-title-link"
+             href="https://www.olx.pl/d/oferta/flat-ID{lid}.html">Mieszkanie {lid}</a>
+          <span data-testid="ad-price">2500 zł</span>
+          <p data-nx-name="P3">Osoba prywatna</p>
+        </article>
+        """
+        ads.append(
+            {
+                "id": lid,
+                "title": f"Mieszkanie {lid}",
+                "url": f"https://www.olx.pl/d/oferta/flat-ID{lid}.html",
+                "isBusiness": False,
+                "isPromoted": is_promoted,
+                "price": {"regularPrice": {"value": 2500, "currencyCode": "PLN"}},
+                "location": {"cityName": "Kraków", "districtName": "Krowodrza"},
+            }
+        )
+
+    listing_state: dict[str, object] = {
+        "pageNumber": page_number,
+        "ads": ads,
+    }
+    if total_elements is not None:
+        listing_state["totalElements"] = total_elements
+    if visible_elements is not None:
+        listing_state["visibleElements"] = visible_elements
+    if total_pages is not None:
+        listing_state["totalPages"] = total_pages
+    if has_next is True:
+        listing_state["links"] = {"next": {"href": f"?page={page_number + 1}"}}
+    elif has_next is False:
+        listing_state["links"] = {}
+
+    state_json = json.dumps(json.dumps({"listing": {"listing": listing_state}}))
+    return f"""
+    <html><body>
+      <section data-testid="listing-grid">{cards_html}</section>
+      <script>window.__PRERENDERED_STATE__ = {state_json};</script>
+    </body></html>
+    """
+
+
 def test_build_seeds_returns_correct_combinations() -> None:
     # Rent seeds
     rent_seeds = orchestrator.build_seeds(
@@ -83,6 +145,41 @@ def test_build_seeds_returns_correct_combinations() -> None:
     )
     assert len(sale_seeds) == 2
     assert "/mieszkania/sprzedaz/krakow/" in sale_seeds[0].base_url
+
+
+def test_build_seeds_with_dist_km_appends_search_dist() -> None:
+    assert orchestrator.DEFAULT_CITIES == ["krakow"]
+    assert orchestrator.DEFAULT_DIST_KM == 30
+
+    rent_seeds = orchestrator.build_seeds(
+        mode="rent",
+        cities=["krakow"],
+        property_types=["mieszkania", "domy", "pokoje"],
+        dist_km=30,
+    )
+    assert [s.base_url for s in rent_seeds] == [
+        "https://www.olx.pl/nieruchomosci/mieszkania/wynajem/krakow/?search%5Bdist%5D=30",
+        "https://www.olx.pl/nieruchomosci/domy/wynajem/krakow/?search%5Bdist%5D=30",
+        "https://www.olx.pl/nieruchomosci/stancje-pokoje/krakow/?search%5Bdist%5D=30",
+    ]
+
+    sale_seeds = orchestrator.build_seeds(
+        mode="sale",
+        cities=["krakow"],
+        property_types=["mieszkania"],
+        dist_km=30,
+    )
+    assert sale_seeds[0].base_url == (
+        "https://www.olx.pl/nieruchomosci/mieszkania/sprzedaz/krakow/?search%5Bdist%5D=30"
+    )
+
+    no_dist = orchestrator.build_seeds(
+        mode="sale",
+        cities=["krakow"],
+        property_types=["mieszkania"],
+        dist_km=0,
+    )
+    assert no_dist[0].base_url == "https://www.olx.pl/nieruchomosci/mieszkania/sprzedaz/krakow/"
 
 
 def test_orchestrator_crawls_and_merges_pages(tmp_path: Path) -> None:
@@ -599,15 +696,16 @@ def test_build_price_band_seeds_generates_expected_urls_and_names() -> None:
         city="krakow",
         property_type="mieszkania",
         seed_name="mieszkania_krakow",
-        base_url="https://www.olx.pl/nieruchomosci/mieszkania/sprzedaz/krakow/",
+        base_url="https://www.olx.pl/nieruchomosci/mieszkania/sprzedaz/krakow/?search%5Bdist%5D=30",
     )
 
     bands = orchestrator.build_price_band_seeds(base_seed)
-    assert len(bands) == len(orchestrator.DEFAULT_SALE_PRICE_BANDS) == 5
+    assert len(bands) == len(orchestrator.DEFAULT_SALE_PRICE_BANDS) == 6
     assert [s.seed_name for s in bands] == [
         "mieszkania_krakow_p_0_350000",
         "mieszkania_krakow_p_350000_550000",
-        "mieszkania_krakow_p_550000_800000",
+        "mieszkania_krakow_p_550000_675000",
+        "mieszkania_krakow_p_675000_800000",
         "mieszkania_krakow_p_800000_1200000",
         "mieszkania_krakow_p_1200000_plus",
     ]
@@ -616,14 +714,49 @@ def test_build_price_band_seeds_generates_expected_urls_and_names() -> None:
     assert all(s.property_type == "mieszkania" for s in bands)
 
     assert parse_qs(urlparse(bands[0].base_url).query) == {
+        "search[dist]": ["30"],
         "search[filter_float_price:to]": ["350000"],
     }
-    assert parse_qs(urlparse(bands[1].base_url).query) == {
-        "search[filter_float_price:from]": ["350000"],
-        "search[filter_float_price:to]": ["550000"],
+    assert parse_qs(urlparse(bands[2].base_url).query) == {
+        "search[dist]": ["30"],
+        "search[filter_float_price:from]": ["550000"],
+        "search[filter_float_price:to]": ["675000"],
     }
-    assert parse_qs(urlparse(bands[4].base_url).query) == {
+    assert parse_qs(urlparse(bands[3].base_url).query) == {
+        "search[dist]": ["30"],
+        "search[filter_float_price:from]": ["675000"],
+        "search[filter_float_price:to]": ["800000"],
+    }
+    assert parse_qs(urlparse(bands[5].base_url).query) == {
+        "search[dist]": ["30"],
         "search[filter_float_price:from]": ["1200000"],
+    }
+
+    rent_seed = orchestrator.Seed(
+        mode="rent",
+        city="krakow",
+        property_type="mieszkania",
+        seed_name="mieszkania_krakow",
+        base_url="https://www.olx.pl/nieruchomosci/mieszkania/wynajem/krakow/?search%5Bdist%5D=30",
+    )
+    rent_bands = orchestrator.build_price_band_seeds(
+        rent_seed, price_bands=orchestrator.DEFAULT_RENT_PRICE_BANDS
+    )
+    assert len(rent_bands) == len(orchestrator.DEFAULT_RENT_PRICE_BANDS) == 8
+    assert [s.seed_name for s in rent_bands] == [
+        "mieszkania_krakow_p_0_1800",
+        "mieszkania_krakow_p_1800_2200",
+        "mieszkania_krakow_p_2200_2450",
+        "mieszkania_krakow_p_2450_2750",
+        "mieszkania_krakow_p_2750_3050",
+        "mieszkania_krakow_p_3050_3600",
+        "mieszkania_krakow_p_3600_4800",
+        "mieszkania_krakow_p_4800_plus",
+    ]
+    assert parse_qs(urlparse(rent_bands[2].base_url).query) == {
+        "search[dist]": ["30"],
+        "search[filter_float_price:from]": ["2200"],
+        "search[filter_float_price:to]": ["2450"],
     }
 
     # Existing query string on seed.base_url should join cleanly with '&'
@@ -674,9 +807,15 @@ def test_orchestrator_slices_capped_krakow_sale_seeds_only(tmp_path: Path, worke
                     if page == "1"
                     else "<html><body><section></section></body></html>"
                 )
-            if price_from == "550000" and price_to == "800000":
+            if price_from == "550000" and price_to == "675000":
                 return (
-                    _sample_page_html(["BAND2_1"])
+                    _sample_page_html(["BAND2A_1"])
+                    if page == "1"
+                    else "<html><body><section></section></body></html>"
+                )
+            if price_from == "675000" and price_to == "800000":
+                return (
+                    _sample_page_html(["BAND2B_1"])
                     if page == "1"
                     else "<html><body><section></section></body></html>"
                 )
@@ -727,11 +866,11 @@ def test_orchestrator_slices_capped_krakow_sale_seeds_only(tmp_path: Path, worke
     assert len(band_urls) > 0
     assert all("&page=" in u and "?page=" not in u for u in band_urls)
 
-    # 4 initial seeds + 5 price-band sub-seeds for mieszkania_krakow = 9 seeds
-    assert summary.seeds_processed == 9
+    # 4 initial seeds + 6 price-band sub-seeds for mieszkania_krakow = 10 seeds
+    assert summary.seeds_processed == 10
     # Capped: mieszkania_krakow, mieszkania_wieliczka, mieszkania_krakow_p_1200000_plus
     assert summary.capped_seeds == 3
-    assert summary.saturation_ratio == pytest.approx(3 / 9)
+    assert summary.saturation_ratio == pytest.approx(3 / 10)
 
     outcomes_by_name = {o.seed_name: o for o in summary.seed_outcomes}
     assert outcomes_by_name["mieszkania_krakow"].outcome == "page_cap"
@@ -749,7 +888,8 @@ def test_orchestrator_slices_capped_krakow_sale_seeds_only(tmp_path: Path, worke
         "olx-BASE_2",
         "olx-BAND0_1",
         "olx-BAND1_1",
-        "olx-BAND2_1",
+        "olx-BAND2A_1",
+        "olx-BAND2B_1",
         "olx-BAND3_1",
         "olx-BAND4_1",
         "olx-BAND4_2",
@@ -757,24 +897,29 @@ def test_orchestrator_slices_capped_krakow_sale_seeds_only(tmp_path: Path, worke
         "olx-WIEL_1",
         "olx-WIEL_2",
     }
-    assert summary.total_unique_listings == 12
+    assert summary.total_unique_listings == 13
 
 
-def test_orchestrator_does_not_slice_rent_seeds_even_when_slice_on_cap_true(
-    tmp_path: Path,
-) -> None:
+def test_orchestrator_slices_capped_krakow_rent_seeds(tmp_path: Path) -> None:
     fetched_urls: list[str] = []
 
     def _fake_fetch(url: str, session: MagicMock | None = None) -> str:
         fetched_urls.append(url)
-        page = parse_qs(urlparse(url).query)["page"][0]
-        return _sample_page_html([f"RENT_{page}"])
+        qs = parse_qs(urlparse(url).query)
+        page = qs["page"][0]
+        if "search[filter_float_price:from]" in qs or "search[filter_float_price:to]" in qs:
+            if page == "1":
+                low = qs.get("search[filter_float_price:from]", ["0"])[0]
+                return _sample_page_html([f"RENT_B_{low}"])
+            return "<html><body><section></section></body></html>"
+        return _sample_page_html([f"RENT_BASE_{page}"])
 
     with patch.object(orchestrator, "fetch_page", side_effect=_fake_fetch):
         summary = orchestrator.run_crawl(
             mode="rent",
             cities=["krakow"],
             property_types=["mieszkania"],
+            dist_km=30,
             max_pages=2,
             workers=1,
             raw_dir=tmp_path / "raw",
@@ -783,9 +928,11 @@ def test_orchestrator_does_not_slice_rent_seeds_even_when_slice_on_cap_true(
             slice_on_cap=True,
         )
 
-    assert summary.seeds_processed == 1
+    assert summary.seeds_processed == 9  # 1 base + 8 rent price-band seeds
     assert summary.capped_seeds == 1
-    assert not any("filter_float_price" in u for u in fetched_urls)
+    band_urls = [u for u in fetched_urls if "filter_float_price" in u]
+    assert len(band_urls) > 0
+    assert all(parse_qs(urlparse(u).query).get("search[dist]") == ["30"] for u in band_urls)
 
 
 def test_orchestrator_slice_on_cap_default_threshold_at_20_pages(tmp_path: Path) -> None:
@@ -829,7 +976,7 @@ def test_orchestrator_slice_on_cap_default_threshold_at_20_pages(tmp_path: Path)
             parsed_dir=tmp_path / "parsed_large",
             snapshot_date="2026-11-29",
         )
-    assert large_summary.seeds_processed == 6
+    assert large_summary.seeds_processed == 7
     assert large_summary.capped_seeds == 1
 
     # Explicit slice_on_cap=False suppresses slicing even at max_pages=20
@@ -1099,3 +1246,333 @@ def test_orchestrator_cli_defaults_snapshot_date_to_utc_today(
 
     assert (tmp_path / "data" / "parsed" / "2026-12-01" / "olx_sale_all.json").exists()
     assert (tmp_path / "data" / "parsed" / "2026-12-01" / "olx_sale_summary.json").exists()
+
+
+def test_orchestrator_cli_dist_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    def _run_cli(extra_args: list[str], subdir: str) -> list[str]:
+        fetched: list[str] = []
+
+        def _fake_fetch(url: str, session: MagicMock | None = None) -> str:
+            fetched.append(url)
+            if "page=1" in url:
+                return _sample_page_html(["CLI1"])
+            return "<html><body><section></section></body></html>"
+
+        monkeypatch.setattr(orchestrator, "fetch_page", _fake_fetch)
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "orchestrator",
+                "--mode",
+                "sale",
+                "--date",
+                "2026-12-01",
+                "--pages",
+                "1",
+                "--workers",
+                "1",
+                "--raw-dir",
+                str(tmp_path / subdir / "raw"),
+                "--parsed-dir",
+                str(tmp_path / subdir / "parsed"),
+                *extra_args,
+            ],
+        )
+        orchestrator.main()
+        return fetched
+
+    # Default (no --cities, no --dist) -> krakow + dist=30
+    default_urls = _run_cli([], "default")
+    assert all(
+        "/krakow/" in u and parse_qs(urlparse(u).query).get("search[dist]") == ["30"]
+        for u in default_urls
+    )
+
+    # Explicit --cities krakow --dist 0 disables dist
+    zero_dist_urls = _run_cli(["--cities", "krakow", "--dist", "0"], "zero_dist")
+    assert all("search[dist]" not in parse_qs(urlparse(u).query) for u in zero_dist_urls)
+
+    # Multiple cities without --dist does not apply dist
+    multi_urls = _run_cli(["--cities", "krakow,wieliczka"], "multi")
+    assert all("search[dist]" not in parse_qs(urlparse(u).query) for u in multi_urls)
+
+    # Non-krakow city with explicit --dist 15 applies dist=15
+    explicit_urls = _run_cli(["--cities", "wieliczka", "--dist", "15"], "explicit")
+    assert all(
+        "/wieliczka/" in u and parse_qs(urlparse(u).query).get("search[dist]") == ["15"]
+        for u in explicit_urls
+    )
+
+
+def test_crawl_seed_does_not_stop_early_on_promoted_repeats_when_metadata_has_next(
+    tmp_path: Path,
+) -> None:
+    fetched_pages: list[int] = []
+
+    def _fake_fetch(url: str, session: MagicMock | None = None) -> str:
+        page = int(parse_qs(urlparse(url).query)["page"][0])
+        fetched_pages.append(page)
+        # 4 repeated promoted ads + 1 unique organic ad per page -> 80% raw overlap,
+        # which used to falsely trip the 60% wrap check at page 2.
+        return _sample_page_html_with_metadata(
+            [f"ORG_{page}"],
+            promoted_ids=["PROMO_1", "PROMO_2", "PROMO_3", "PROMO_4"],
+            total_elements=1000,
+            visible_elements=2752,
+            total_pages=25,
+            page_number=page,
+            has_next=page < 25,
+        )
+
+    seed = orchestrator.Seed(
+        mode="sale",
+        city="krakow",
+        property_type="mieszkania",
+        seed_name="mieszkania_krakow",
+        base_url="https://www.olx.pl/nieruchomosci/mieszkania/sprzedaz/krakow/?search%5Bdist%5D=30",
+    )
+
+    with patch.object(orchestrator, "fetch_page", side_effect=_fake_fetch):
+        pages, total_items, written_paths, outcome = orchestrator._crawl_seed(
+            seed,
+            max_pages=30,
+            raw_dir=tmp_path / "raw",
+            parsed_dir=tmp_path / "parsed",
+        )
+
+    assert fetched_pages == list(range(1, 26))
+    assert pages == 25
+    assert total_items == 25 * 5
+    assert len(written_paths) == 25
+    assert outcome == orchestrator.SeedOutcome(
+        seed_name="mieszkania_krakow",
+        mode="sale",
+        city="krakow",
+        property_type="mieszkania",
+        outcome="page_cap",
+        pages_fetched=25,
+        unique_listings=29,  # 4 promoted + 25 organic
+        error_message=None,
+        total_elements=1000,
+        visible_elements=2752,
+    )
+
+
+def test_crawl_seed_stops_cleanly_with_ok_at_total_pages_when_under_cap(
+    tmp_path: Path,
+) -> None:
+    fetched_pages: list[int] = []
+
+    def _fake_fetch(url: str, session: MagicMock | None = None) -> str:
+        page = int(parse_qs(urlparse(url).query)["page"][0])
+        fetched_pages.append(page)
+        return _sample_page_html_with_metadata(
+            [f"DOM_ORG_{page}"],
+            promoted_ids=["DOM_P1", "DOM_P2", "DOM_P3", "DOM_P4"],
+            total_elements=129,
+            visible_elements=129,
+            total_pages=4,
+            page_number=page,
+            has_next=page < 4,
+        )
+
+    seed = orchestrator.Seed(
+        mode="rent",
+        city="krakow",
+        property_type="domy",
+        seed_name="domy_krakow",
+        base_url="https://www.olx.pl/nieruchomosci/domy/wynajem/krakow/?search%5Bdist%5D=30",
+    )
+
+    with patch.object(orchestrator, "fetch_page", side_effect=_fake_fetch):
+        pages, _, written_paths, outcome = orchestrator._crawl_seed(
+            seed,
+            max_pages=30,
+            raw_dir=tmp_path / "raw",
+            parsed_dir=tmp_path / "parsed",
+        )
+
+    assert fetched_pages == [1, 2, 3, 4]
+    assert pages == 4
+    assert len(written_paths) == 4
+    assert outcome.outcome == "ok"
+    assert outcome.total_elements == 129
+    assert outcome.visible_elements == 129
+    assert outcome.unique_listings == 8
+
+
+def test_crawl_seed_organic_wrap_requires_two_consecutive_high_overlap_pages(
+    tmp_path: Path,
+) -> None:
+    base_organic = [f"O{i}" for i in range(1, 11)]
+
+    # Case 1: 1 high-overlap page on page 2, then fresh organic listings on page 3 -> ok
+    def _fake_transient_overlap(url: str, session: MagicMock | None = None) -> str:
+        page = int(parse_qs(urlparse(url).query)["page"][0])
+        if page == 1:
+            ids = base_organic
+        elif page == 2:
+            ids = base_organic[:9] + ["O_NEW2"]  # 90% overlap (>=85%), 1st page only
+        elif page == 3:
+            ids = [f"FRESH3_{i}" for i in range(1, 11)]  # resets consecutive counter
+        else:
+            ids = [f"FRESH4_{i}" for i in range(1, 11)]
+        return _sample_page_html_with_metadata(
+            ids,
+            total_elements=40,
+            visible_elements=40,
+            total_pages=4,
+            page_number=page,
+            has_next=page < 4,
+        )
+
+    seed = orchestrator.Seed(
+        mode="rent",
+        city="krakow",
+        property_type="mieszkania",
+        seed_name="mieszkania_krakow",
+        base_url="https://www.olx.pl/nieruchomosci/mieszkania/wynajem/krakow/",
+    )
+
+    with patch.object(orchestrator, "fetch_page", side_effect=_fake_transient_overlap):
+        pages_ok, _, written_ok, outcome_ok = orchestrator._crawl_seed(
+            seed,
+            max_pages=10,
+            raw_dir=tmp_path / "raw_ok",
+            parsed_dir=tmp_path / "parsed_ok",
+        )
+    assert pages_ok == 4
+    assert len(written_ok) == 4
+    assert outcome_ok.outcome == "ok"
+
+    # Case 2: 2 consecutive high-overlap pages (page 2 AND page 3) -> stops at page 3 with wrap
+    def _fake_two_consecutive_wraps(url: str, session: MagicMock | None = None) -> str:
+        page = int(parse_qs(urlparse(url).query)["page"][0])
+        if page == 1:
+            ids = base_organic
+        elif page == 2:
+            ids = base_organic[:9] + ["O_DUP2"]
+        else:
+            ids = base_organic[:9] + ["O_DUP3"]
+        return _sample_page_html_with_metadata(
+            ids,
+            total_elements=400,
+            visible_elements=400,
+            total_pages=10,
+            page_number=page,
+            has_next=page < 10,
+        )
+
+    with patch.object(orchestrator, "fetch_page", side_effect=_fake_two_consecutive_wraps):
+        pages_wrap, _, written_wrap, outcome_wrap = orchestrator._crawl_seed(
+            seed,
+            max_pages=10,
+            raw_dir=tmp_path / "raw_wrap",
+            parsed_dir=tmp_path / "parsed_wrap",
+        )
+    assert pages_wrap == 3
+    assert len(written_wrap) == 2
+    assert outcome_wrap.outcome == "wrap"
+    assert not (tmp_path / "raw_wrap" / "olx_rent_mieszkania_krakow_page_3.html").exists()
+
+    # Case 3: page > meta.total_pages with >= 0.6 overlap immediately wraps
+    def _fake_past_total_pages(url: str, session: MagicMock | None = None) -> str:
+        page = int(parse_qs(urlparse(url).query)["page"][0])
+        if page == 1:
+            return _sample_page_html_with_metadata(
+                ["A1", "A2", "A3"],
+                total_elements=10,
+                visible_elements=10,
+                total_pages=3,
+                page_number=1,
+                has_next=True,
+            )
+        return _sample_page_html_with_metadata(
+            ["A1", "A2", "A4"],
+            total_elements=10,
+            visible_elements=10,
+            total_pages=1,
+            page_number=page,
+            has_next=False,
+        )
+
+    with patch.object(orchestrator, "fetch_page", side_effect=_fake_past_total_pages):
+        pages_past, _, written_past, outcome_past = orchestrator._crawl_seed(
+            seed,
+            max_pages=5,
+            raw_dir=tmp_path / "raw_past",
+            parsed_dir=tmp_path / "parsed_past",
+        )
+    assert pages_past == 2
+    assert len(written_past) == 1
+    assert outcome_past.outcome == "wrap"
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_band_count", "visible_elements"),
+    [
+        ("sale", 6, 2752),
+        ("rent", 8, 3936),
+    ],
+)
+def test_orchestrator_slices_on_olx_25_page_ceiling_with_dist_30(
+    tmp_path: Path,
+    mode: str,
+    expected_band_count: int,
+    visible_elements: int,
+) -> None:
+    fetched_urls: list[str] = []
+
+    def _fake_fetch(url: str, session: MagicMock | None = None) -> str:
+        fetched_urls.append(url)
+        qs = parse_qs(urlparse(url).query)
+        page = int(qs["page"][0])
+        assert qs.get("search[dist]") == ["30"]
+
+        if "search[filter_float_price:from]" in qs or "search[filter_float_price:to]" in qs:
+            low = qs.get("search[filter_float_price:from]", ["0"])[0]
+            return _sample_page_html_with_metadata(
+                [f"{mode}_B_{low}_{page}"],
+                total_elements=50,
+                visible_elements=50,
+                total_pages=1,
+                page_number=page,
+                has_next=False,
+            )
+
+        return _sample_page_html_with_metadata(
+            [f"{mode}_ORG_{page}"],
+            promoted_ids=["SHARED_PROMO_1", "SHARED_PROMO_2", "SHARED_PROMO_3"],
+            total_elements=1000,
+            visible_elements=visible_elements,
+            total_pages=25,
+            page_number=page,
+            has_next=page < 25,
+        )
+
+    with patch.object(orchestrator, "fetch_page", side_effect=_fake_fetch):
+        summary = orchestrator.run_crawl(
+            mode=mode,
+            cities=["krakow"],
+            property_types=["mieszkania"],
+            dist_km=30,
+            max_pages=30,
+            workers=1,
+            raw_dir=tmp_path / f"raw_{mode}",
+            parsed_dir=tmp_path / f"parsed_{mode}",
+            snapshot_date="2026-12-01",
+        )
+
+    assert summary.seeds_processed == 1 + expected_band_count
+    assert summary.capped_seeds == 1
+    assert summary.seed_outcomes[0].outcome == "page_cap"
+    assert summary.seed_outcomes[0].pages_fetched == 25
+    assert summary.seed_outcomes[0].total_elements == 1000
+    assert summary.seed_outcomes[0].visible_elements == visible_elements
+
+    band_urls = [u for u in fetched_urls if "filter_float_price" in u]
+    assert len(band_urls) == expected_band_count
+    assert all(parse_qs(urlparse(u).query).get("search[dist]") == ["30"] for u in band_urls)

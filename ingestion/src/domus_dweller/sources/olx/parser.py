@@ -1,8 +1,22 @@
 import json
 import re
+from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
+
+
+@dataclass(frozen=True)
+class SearchPageMetadata:
+    """Pagination and result-count metadata extracted from OLX search state."""
+
+    total_elements: int | None = None
+    visible_elements: int | None = None
+    total_pages: int | None = None
+    page_number: int | None = None
+    has_next: bool | None = None
+    ads_count: int | None = None
+    expansion_ads_count: int | None = None
 
 
 def _seller_segment_from_text(seller_text: str) -> str:
@@ -27,16 +41,32 @@ def _seller_type_from_text(seller_text: str, *, is_business: bool | None = None)
     return "unknown"
 
 
+def extract_search_metadata_from_tree(tree: HTMLParser) -> SearchPageMetadata:
+    """Extract search pagination and count metadata from an already-parsed HTML tree."""
+    return _extract_search_metadata_from_state(_decode_prerendered_state(tree))
+
+
+def parse_search_metadata(raw_html: str) -> SearchPageMetadata:
+    """Extract search pagination and count metadata from raw OLX search HTML."""
+    return extract_search_metadata_from_tree(HTMLParser(raw_html))
+
+
 def parse_search_results(raw_html: str) -> list[dict]:
     tree = HTMLParser(raw_html)
     for s in tree.css("style"):
         s.decompose()
+    raw_state = _decode_prerendered_state(tree)
+    if isinstance(_nested_get(raw_state, "listing", "listing"), dict):
+        meta = _extract_search_metadata_from_state(raw_state)
+        if meta.total_elements == 0 or meta.ads_count == 0:
+            return []
+
     page_city = _extract_page_city(tree)
-    prerendered_state = _parse_prerendered_state(tree)
+    prerendered_state, prerendered_ads = _extract_prerendered_ads(raw_state)
     card_listings = _parse_card_listings(tree)
     jsonld_listings = _parse_jsonld_offers(tree, page_city=page_city)
     merged = _merge_card_and_jsonld(card_listings, jsonld_listings)
-    merged = _merge_with_prerendered(merged, prerendered_state)
+    merged = _merge_with_prerendered(merged, prerendered_state, prerendered_ads)
     return _enrich_missing_districts(merged, page_city=page_city)
 
 
@@ -130,14 +160,22 @@ def _parse_card_listings(tree: HTMLParser) -> list[dict]:
     listings: list[dict] = []
     seen_ids: set[str] = set()
 
-    for card in tree.css("[data-cy='l-card'], article[data-cy='l-card']"):
+    # OLX search pages render a primary listing-grid and often a second grid for
+    # national `expansionListing` recommendations; fall back to the full DOM only
+    # for synthetic fixtures that omit `listing-grid`.
+    grids = tree.css("[data-testid='listing-grid']")
+    cards = (
+        grids[0].css("[data-cy='l-card'], article[data-cy='l-card']")
+        if grids
+        else tree.css("[data-cy='l-card'], article[data-cy='l-card']")
+    )
+
+    for card in cards:
         link = card.css_first("a[data-testid='card-title-link']") or card.css_first("a[href]")
         source_url = ""
         title = ""
         if link is not None:
-            source_url = (link.attributes.get("href") or "").strip()
-            if source_url.startswith("/"):
-                source_url = f"https://www.olx.pl{source_url}"
+            source_url = _normalize_olx_url(link.attributes.get("href") or "")
             title = link.text(separator=" ", strip=True)
 
         # OLX search pages may contain cross-site promo cards (e.g. Otodom).
@@ -286,6 +324,13 @@ def _parse_jsonld_offers(tree: HTMLParser, *, page_city: str | None) -> list[dic
             )
 
     return listings
+
+
+def _normalize_olx_url(url: str) -> str:
+    cleaned = url.strip()
+    if cleaned.startswith("/"):
+        return f"https://www.olx.pl{cleaned}"
+    return cleaned
 
 
 def _is_olx_url(url: str) -> bool:
@@ -748,6 +793,19 @@ def _clean_text(value: object) -> str | None:
     return text or None
 
 
+def _as_int(value: object) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
 def _as_float(value: object) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
@@ -819,28 +877,65 @@ def _detail_ad_state(tree: HTMLParser) -> dict:
     return {}
 
 
-def _parse_prerendered_state(tree: HTMLParser) -> dict[str, dict]:
-    state = _decode_prerendered_state(tree)
-    if not state:
-        return {}
+def _extract_search_metadata_from_state(state: dict | None) -> SearchPageMetadata:
+    if not isinstance(state, dict):
+        return SearchPageMetadata()
+    listing_state = _nested_get(state, "listing", "listing")
+    if not isinstance(listing_state, dict):
+        return SearchPageMetadata()
+
+    links = listing_state.get("links")
+    has_next = bool(links.get("next")) if isinstance(links, dict) else None
+    ads = listing_state.get("ads")
+    ads_count = len(ads) if isinstance(ads, list) else None
+
+    exp = listing_state.get("expansionListing")
+    if not isinstance(exp, dict):
+        alt_exp = _nested_get(state, "listing", "expansionListing")
+        if isinstance(alt_exp, dict):
+            exp = alt_exp
+    expansion_ads = exp.get("ads") if isinstance(exp, dict) else None
+    expansion_ads_count = len(expansion_ads) if isinstance(expansion_ads, list) else None
+
+    return SearchPageMetadata(
+        total_elements=_as_int(listing_state.get("totalElements")),
+        visible_elements=_as_int(listing_state.get("visibleElements")),
+        total_pages=_as_int(listing_state.get("totalPages")),
+        page_number=_as_int(listing_state.get("pageNumber")),
+        has_next=has_next,
+        ads_count=ads_count,
+        expansion_ads_count=expansion_ads_count,
+    )
+
+
+def _extract_prerendered_ads(
+    state: dict | None,
+) -> tuple[dict[str, dict], list[tuple[str, str, dict]]]:
+    if not isinstance(state, dict):
+        return {}, []
 
     ads = _nested_get(state, "listing", "listing", "ads")
     if not isinstance(ads, list):
         # Malformed or reshaped state: fall back to the card parser
         # instead of crashing the whole crawl.
-        return {}
-    prerendered_data = {}
+        return {}, []
+
+    prerendered_data: dict[str, dict] = {}
+    standalone_ads: list[tuple[str, str, dict]] = []
+    seen_standalone_ids: set[str] = set()
+
     for ad in ads:
         if not isinstance(ad, dict):
             continue
         ad_id = str(ad.get("id") or "").strip()
-        url = str(ad.get("url") or ad.get("urlPath") or "").strip()
-        short_id = _extract_olx_listing_id(url)
+        raw_ad_url = _normalize_olx_url(str(ad.get("url") or ""))
+        lookup_url = raw_ad_url or _normalize_olx_url(str(ad.get("urlPath") or ""))
+        short_id = _extract_olx_listing_id(lookup_url)
         if not ad_id and not short_id:
             continue
 
         params_raw = ad.get("params") or []
-        params_dict = {}
+        params_dict: dict[str, str] = {}
         if isinstance(params_raw, list):
             for p in params_raw:
                 if isinstance(p, dict) and "name" in p and "value" in p:
@@ -855,6 +950,13 @@ def _parse_prerendered_state(tree: HTMLParser) -> dict[str, dict]:
         elif is_business is True:
             seller_segment = "professional"
 
+        promotion = ad.get("promotion")
+        is_promoted = bool(
+            ad.get("isPromoted") is True
+            or (isinstance(promotion, dict) and promotion.get("top_ad") is True)
+        )
+        seller_name = _clean_text(_nested_get(ad, "user", "name"))
+
         price_obj = ad.get("price")
         price_total = None
         currency = None
@@ -862,7 +964,7 @@ def _parse_prerendered_state(tree: HTMLParser) -> dict[str, dict]:
             regular_price = price_obj.get("regularPrice")
             if isinstance(regular_price, dict):
                 val = regular_price.get("value")
-                if isinstance(val, (int, float)):
+                if isinstance(val, int | float) and not isinstance(val, bool):
                     price_total = float(val)
                 curr_code = regular_price.get("currencyCode")
                 if curr_code:
@@ -875,97 +977,188 @@ def _parse_prerendered_state(tree: HTMLParser) -> dict[str, dict]:
         loc = ad.get("location")
         if not isinstance(loc, dict):
             loc = {}
-        city = loc.get("cityName")
-        district = loc.get("districtName")
-        path_name = loc.get("pathName")
         map_obj = ad.get("map")
         if not isinstance(map_obj, dict):
             map_obj = {}
-        lat = map_obj.get("lat")
-        lon = map_obj.get("lon")
+
+        evidence_text = " ".join(part for part in [title, desc] if part).strip()
+        rent_additional, rent_additional_currency = _extract_additional_rent(
+            detail_params=params_dict,
+            evidence_text=evidence_text or None,
+        )
 
         entry = {
             "detail_params": params_dict,
             "description": desc,
             "title": title,
             "seller_segment": seller_segment,
+            "seller_name": seller_name,
+            "is_promoted": is_promoted,
             "price_total": price_total,
             "currency": currency,
-            "city": _clean_text(city),
-            "district": _clean_text(district),
-            "location_approx": _clean_text(path_name),
-            "latitude": _as_float(lat),
-            "longitude": _as_float(lon),
+            "city": _clean_text(loc.get("cityName")),
+            "district": _clean_text(loc.get("districtName")),
+            "location_approx": _clean_text(loc.get("pathName")),
+            "latitude": _as_float(map_obj.get("lat")),
+            "longitude": _as_float(map_obj.get("lon")),
+            "building_type": _clean_text(params_dict.get("rodzaj zabudowy")),
+            "market_type": _clean_text(params_dict.get("rynek")),
+            "furnished": _extract_yes_no(params_dict.get("umeblowane")),
+            "rent_additional": rent_additional,
+            "rent_additional_currency": rent_additional_currency,
+            "images": _extract_images(ad.get("photos")),
+            "price_valid_until": _clean_text(ad.get("validToTime")),
         }
         if ad_id:
-            prerendered_data[f"olx-{ad_id}"] = entry
-            prerendered_data[ad_id] = entry
+            prerendered_data.setdefault(f"olx-{ad_id}", entry)
+            prerendered_data.setdefault(ad_id, entry)
         if short_id:
-            prerendered_data[short_id] = entry
+            prerendered_data.setdefault(short_id, entry)
 
+        standalone_id = (
+            _extract_olx_listing_id(raw_ad_url) if raw_ad_url and _is_olx_url(raw_ad_url) else ""
+        )
+        if standalone_id and standalone_id not in seen_standalone_ids:
+            seen_standalone_ids.add(standalone_id)
+            standalone_ads.append((standalone_id, raw_ad_url, entry))
+
+    return prerendered_data, standalone_ads
+
+
+def _parse_prerendered_state(tree: HTMLParser) -> dict[str, dict]:
+    prerendered_data, _ = _extract_prerendered_ads(_decode_prerendered_state(tree))
     return prerendered_data
 
 
-def _merge_with_prerendered(merged: list[dict], prerendered_state: dict[str, dict]) -> list[dict]:
+def _apply_prerendered_data(item: dict, data: dict) -> None:
+    if data.get("description"):
+        item["description"] = data["description"]
+    if data.get("title") and not item.get("title"):
+        item["title"] = data["title"]
+    # `isBusiness` from the prerendered state is source data, not a text
+    # heuristic: it wins over a seller badge parsed from the card.
+    if data.get("seller_segment"):
+        item["seller_segment"] = data["seller_segment"]
+    if data.get("seller_name"):
+        item["seller_name"] = data["seller_name"]
+    if "is_promoted" in data:
+        item["is_promoted"] = data["is_promoted"]
+
+    if data.get("city"):
+        item["city"] = data["city"]
+        item["municipality"] = data["city"]
+    if data.get("district") and (not item.get("district") or item.get("district") == "Kraków"):
+        item["district"] = data["district"]
+    if data.get("location_approx") and (
+        not item.get("location_approx") or item.get("location_approx") == item.get("city")
+    ):
+        item["location_approx"] = data["location_approx"]
+    elif (
+        not item.get("location_approx") or item.get("location_approx") == item.get("city")
+    ) and item.get("district"):
+        item["location_approx"] = _build_location_approx(
+            city=item.get("city"), district=item.get("district")
+        )
+    if data.get("latitude") is not None and item.get("latitude") is None:
+        item["latitude"] = data["latitude"]
+    if data.get("longitude") is not None and item.get("longitude") is None:
+        item["longitude"] = data["longitude"]
+
+    if data.get("price_total") is not None and (
+        item.get("price_total") is None or item.get("price_total") < 100
+    ):
+        item["price_total"] = data["price_total"]
+        if data.get("currency"):
+            item["currency"] = data["currency"]
+
+    if data.get("images") and not item.get("images"):
+        item["images"] = data["images"]
+    if data.get("price_valid_until") and not item.get("price_valid_until"):
+        item["price_valid_until"] = data["price_valid_until"]
+
+    # Use parser regexes on detail_params if available!
+    params = data.get("detail_params", {})
+    if params:
+        item["detail_params"] = params
+        prerendered_area = _extract_area_sqm(params.get("powierzchnia"))
+        if prerendered_area is not None:
+            item["area_sqm"] = prerendered_area
+        prerendered_rooms = _extract_rooms(params.get("liczba pokoi"))
+        if prerendered_rooms is not None:
+            item["rooms"] = prerendered_rooms
+        prerendered_floor = params.get("poziom") or params.get("piętro")
+        if prerendered_floor:
+            item["floor"] = prerendered_floor
+        prerendered_sqm = _extract_price_per_sqm(
+            params.get("cena za m²") or params.get("price_per_m")
+        )
+        if prerendered_sqm is not None:
+            item["price_per_sqm_source"] = prerendered_sqm
+
+    if data.get("building_type") is not None:
+        item["building_type"] = data["building_type"]
+    if data.get("market_type") is not None:
+        item["market_type"] = data["market_type"]
+    if data.get("furnished") is not None:
+        item["furnished"] = data["furnished"]
+    if data.get("rent_additional") is not None:
+        item["rent_additional"] = data["rent_additional"]
+        if data.get("rent_additional_currency"):
+            item["rent_additional_currency"] = data["rent_additional_currency"]
+
+
+def _merge_with_prerendered(
+    merged: list[dict],
+    prerendered_state: dict[str, dict],
+    prerendered_ads: list[tuple[str, str, dict]] | None = None,
+) -> list[dict]:
+    seen_ids: set[str] = set()
+    matched_entries: set[int] = set()
+
     for item in merged:
-        listing_id = item.get("source_listing_id")
-        numeric_id = item.get("source_numeric_id")
-        data = prerendered_state.get(listing_id)
+        listing_id = str(item.get("source_listing_id") or "").strip()
+        numeric_id = str(item.get("source_numeric_id") or "").strip()
+        if listing_id:
+            seen_ids.add(listing_id)
+
+        data = prerendered_state.get(listing_id) if listing_id else None
         if not data and numeric_id:
             data = prerendered_state.get(numeric_id)
         if data:
-            if data.get("description"):
-                item["description"] = data["description"]
-            if data.get("title") and not item.get("title"):
-                item["title"] = data["title"]
-            # `isBusiness` from the prerendered state is source data, not a text
-            # heuristic: it wins over a seller badge parsed from the card.
-            if data.get("seller_segment"):
-                item["seller_segment"] = data["seller_segment"]
-
-            if data.get("city"):
-                item["city"] = data["city"]
-                item["municipality"] = data["city"]
-            if data.get("district") and (
-                not item.get("district") or item.get("district") == "Kraków"
-            ):
-                item["district"] = data["district"]
-            if data.get("location_approx") and (
-                not item.get("location_approx") or item.get("location_approx") == item.get("city")
-            ):
-                item["location_approx"] = data["location_approx"]
-            if data.get("latitude") is not None and item.get("latitude") is None:
-                item["latitude"] = data["latitude"]
-            if data.get("longitude") is not None and item.get("longitude") is None:
-                item["longitude"] = data["longitude"]
-
-            if data.get("price_total") is not None and (
-                item.get("price_total") is None or item.get("price_total") < 100
-            ):
-                item["price_total"] = data["price_total"]
-                if data.get("currency"):
-                    item["currency"] = data["currency"]
-
-            # Use parser regexes on detail_params if available!
-            params = data.get("detail_params", {})
-            if params:
-                item["detail_params"] = params
-                prerendered_area = _extract_area_sqm(params.get("powierzchnia"))
-                if prerendered_area is not None:
-                    item["area_sqm"] = prerendered_area
-                prerendered_rooms = _extract_rooms(params.get("liczba pokoi"))
-                if prerendered_rooms is not None:
-                    item["rooms"] = prerendered_rooms
-                prerendered_floor = params.get("poziom") or params.get("piętro")
-                if prerendered_floor:
-                    item["floor"] = prerendered_floor
-                prerendered_sqm = _extract_price_per_sqm(
-                    params.get("cena za m²") or params.get("price_per_m")
-                )
-                if prerendered_sqm is not None:
-                    item["price_per_sqm_source"] = prerendered_sqm
+            matched_entries.add(id(data))
+            _apply_prerendered_data(item, data)
 
         item.pop("source_numeric_id", None)
+
+    for standalone_id, source_url, data in prerendered_ads or ():
+        if standalone_id in seen_ids or id(data) in matched_entries:
+            continue
+        seen_ids.add(standalone_id)
+        matched_entries.add(id(data))
+        item = {
+            "source": "olx",
+            "source_listing_id": standalone_id,
+            "source_url": source_url,
+            "title": "",
+            "description": "",
+            "price_total": None,
+            "price_per_sqm_source": None,
+            "currency": None,
+            "area_sqm": None,
+            "rooms": None,
+            "district": None,
+            "city": None,
+            "municipality": None,
+            "location_approx": None,
+            "latitude": None,
+            "longitude": None,
+            "images": [],
+            "price_valid_until": None,
+            "seller_segment": "unknown",
+        }
+        _apply_prerendered_data(item, data)
+        item.pop("source_numeric_id", None)
+        merged.append(item)
 
     return merged
 

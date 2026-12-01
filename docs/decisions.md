@@ -40,3 +40,14 @@
 
 - keep zero recurring spend by default.
 - avoid paid services unless explicitly approved.
+
+## Gold Analytics Policy
+
+- Residential scope: retain `pokoje` (`room`) flagged in Bronze and Silver, and exclude `room` from Gold v1 analytics and maps (`flat` and `house` are tracked separately; `flat` is the default for buy-vs-rent comparisons).
+- Rent metrics: publish both base rent (`price_total` / `price_per_sqm` for buy-vs-rent gross yield) and `rent_total_monthly = price_total + COALESCE(rent_additional, 0)` (for tenant affordability).
+- Outlier and commercial filtering: keep Bronze and Silver unfiltered; apply residential area/room bounds, minimum H3 hex sample counts, and commercial keyword filtering in Gold only.
+
+## BI & Visualization
+
+- BI tool: Preset Starter (managed Apache Superset free tier) connected directly to MotherDuck (`duckdb:///md:...`), maintaining zero recurring spend.
+- Spatial layers: use deck.gl GeoJSON/polygon layers for H3 hexagons and Kraków districts.

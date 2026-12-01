@@ -5,9 +5,10 @@ UA := Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chr
 OLX_BASE_URL := https://www.olx.pl/nieruchomosci
 FETCH_FLAGS := --fail --silent --show-error --location --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 45
 MD_DATABASE ?= my_db
-# Approximate 30 km coverage around Krakow, configurable per run:
-# make daily-olx CITIES="krakow wieliczka skawina"
-CITIES ?= krakow wieliczka skawina niepolomice zabierzow zielonki swiatniki-gorne
+# Approximate 30 km coverage around Krakow (Option 1A), configurable per run:
+# make daily-olx DIST_KM=0 CITIES="krakow wieliczka skawina"
+CITIES ?= krakow
+DIST_KM ?= 30
 # "All non-commercial housing types" in OLX categories for v1:
 PROPERTY_TYPES_RENT ?= mieszkania domy pokoje
 PROPERTY_TYPES_SALE ?= mieszkania domy
@@ -31,13 +32,13 @@ ENRICH_WORKERS ?= 8
 STALE_DAYS ?= 14
 
 daily-olx-rent:
-	uv run python -m domus_dweller.sources.olx.orchestrator --mode rent --date "$(DATE)" --pages "$(PAGES)" --cities "$(CITIES)" --workers "$(WORKERS)"
+	uv run python -m domus_dweller.sources.olx.orchestrator --mode rent --date "$(DATE)" --pages "$(PAGES)" --cities "$(CITIES)" --dist "$(DIST_KM)" --workers "$(WORKERS)"
 
 daily-olx-sale:
-	uv run python -m domus_dweller.sources.olx.orchestrator --mode sale --date "$(DATE)" --pages "$(PAGES)" --cities "$(CITIES)" --workers "$(WORKERS)"
+	uv run python -m domus_dweller.sources.olx.orchestrator --mode sale --date "$(DATE)" --pages "$(PAGES)" --cities "$(CITIES)" --dist "$(DIST_KM)" --workers "$(WORKERS)"
 
 daily-olx:
-	uv run python -m domus_dweller.sources.olx.orchestrator --mode both --date "$(DATE)" --pages "$(PAGES)" --cities "$(CITIES)" --workers "$(WORKERS)"
+	uv run python -m domus_dweller.sources.olx.orchestrator --mode both --date "$(DATE)" --pages "$(PAGES)" --cities "$(CITIES)" --dist "$(DIST_KM)" --workers "$(WORKERS)"
 
 daily-olx-parse: daily-olx
 

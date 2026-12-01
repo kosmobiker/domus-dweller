@@ -15,17 +15,14 @@ from curl_cffi import requests as curl_requests
 
 from domus_dweller.jsonio import write_json_atomic
 from domus_dweller.merge_pages import _merge_unique
-from domus_dweller.sources.olx.parser import parse_search_results
+from domus_dweller.sources.olx.parser import (
+    SearchPageMetadata,
+    parse_search_metadata,
+    parse_search_results,
+)
 
-DEFAULT_CITIES = [
-    "krakow",
-    "wieliczka",
-    "skawina",
-    "niepolomice",
-    "zabierzow",
-    "zielonki",
-    "swiatniki-gorne",
-]
+DEFAULT_CITIES = ["krakow"]
+DEFAULT_DIST_KM = 30
 
 DEFAULT_RENT_PROPERTIES = ["mieszkania", "domy", "pokoje"]
 DEFAULT_SALE_PROPERTIES = ["mieszkania", "domy"]
@@ -34,9 +31,21 @@ OLX_BASE_URL = "https://www.olx.pl/nieruchomosci"
 DEFAULT_SALE_PRICE_BANDS: tuple[tuple[int | None, int | None], ...] = (
     (None, 350_000),
     (350_000, 550_000),
-    (550_000, 800_000),
+    (550_000, 675_000),
+    (675_000, 800_000),
     (800_000, 1_200_000),
     (1_200_000, None),
+)
+
+DEFAULT_RENT_PRICE_BANDS: tuple[tuple[int | None, int | None], ...] = (
+    (None, 1_800),
+    (1_800, 2_200),
+    (2_200, 2_450),
+    (2_450, 2_750),
+    (2_750, 3_050),
+    (3_050, 3_600),
+    (3_600, 4_800),
+    (4_800, None),
 )
 
 # Source category slugs are mapped to canonical values at ingest. The seed path is
@@ -76,6 +85,8 @@ class SeedOutcome:
     pages_fetched: int
     unique_listings: int
     error_message: str | None = None
+    total_elements: int | None = None
+    visible_elements: int | None = None
 
 
 @dataclass
@@ -97,12 +108,14 @@ def build_seeds(
     mode: str,
     cities: list[str],
     property_types: list[str] | None = None,
+    dist_km: int | None = None,
 ) -> list[Seed]:
     if property_types is None:
         property_types = DEFAULT_RENT_PROPERTIES if mode == "rent" else DEFAULT_SALE_PROPERTIES
 
     seeds: list[Seed] = []
     mode_slug = "wynajem" if mode == "rent" else "sprzedaz"
+    dist_query = urlencode({"search[dist]": dist_km}) if dist_km is not None and dist_km > 0 else ""
 
     for city in cities:
         for prop in property_types:
@@ -112,6 +125,9 @@ def build_seeds(
                 base_url = f"{OLX_BASE_URL}/{category_slug}/{city}/"
             else:
                 base_url = f"{OLX_BASE_URL}/{prop}/{mode_slug}/{city}/"
+            if dist_query:
+                sep = "&" if "?" in base_url else "?"
+                base_url = f"{base_url}{sep}{dist_query}"
 
             seeds.append(
                 Seed(
@@ -127,9 +143,11 @@ def build_seeds(
 
 def build_price_band_seeds(
     seed: Seed,
-    price_bands: Sequence[tuple[int | None, int | None]] = DEFAULT_SALE_PRICE_BANDS,
+    price_bands: Sequence[tuple[int | None, int | None]] | None = None,
 ) -> list[Seed]:
     """Expand a saturated seed into price-bounded sub-seeds for deeper pagination."""
+    if price_bands is None:
+        price_bands = DEFAULT_RENT_PRICE_BANDS if seed.mode == "rent" else DEFAULT_SALE_PRICE_BANDS
     band_seeds: list[Seed] = []
     for low, high in price_bands:
         params: dict[str, int] = {}
@@ -214,6 +232,66 @@ def _stamp_property_type(listings: list[dict], source_property_type: str) -> Non
         listing["property_type_source"] = source_property_type
 
 
+def _has_id_overlap(
+    page_ids: list[str], seen_ids: set[str], threshold: float
+) -> tuple[int, float, bool]:
+    if not page_ids:
+        return 0, 0.0, False
+    overlap = sum(1 for pid in page_ids if pid in seen_ids)
+    ratio = overlap / len(page_ids)
+    return overlap, ratio, ratio >= threshold
+
+
+def _max_optional_int(current: int | None, observed: int | None) -> int | None:
+    if observed is None:
+        return current
+    return observed if current is None else max(current, observed)
+
+
+def _check_pagination_wrap(
+    *,
+    seed: Seed,
+    page: int,
+    meta: SearchPageMetadata,
+    all_page_ids: list[str],
+    organic_ids: list[str],
+    seen_ids: set[str],
+    consecutive_organic_wraps: int,
+) -> tuple[bool, int]:
+    """Return `(should_stop_as_wrap, updated_consecutive_organic_wraps)`."""
+    has_metadata = meta.total_pages is not None or meta.has_next is not None
+    should_check_raw_wrap = not has_metadata or (
+        meta.total_pages is not None and page > meta.total_pages
+    )
+    if page > 1 and should_check_raw_wrap:
+        overlap, overlap_ratio, wrapped = _has_id_overlap(all_page_ids, seen_ids, 0.6)
+        if wrapped:
+            print(
+                f"[OLX {seed.mode}] Pagination loop detected at {seed.seed_name} "
+                f"page {page} ({overlap}/{len(all_page_ids)} duplicates, "
+                f"{overlap_ratio:.0%}), stopping this seed"
+            )
+            return True, 0
+
+    if not has_metadata:
+        return False, 0
+
+    if page > 1 and len(organic_ids) >= 8:
+        overlap, overlap_ratio, high_overlap = _has_id_overlap(organic_ids, seen_ids, 0.85)
+        if high_overlap:
+            updated = consecutive_organic_wraps + 1
+            if updated >= 2:
+                print(
+                    f"[OLX {seed.mode}] Organic pagination loop detected at "
+                    f"{seed.seed_name} page {page} ({overlap}/{len(organic_ids)} "
+                    f"organic duplicates, {overlap_ratio:.0%}), stopping this seed"
+                )
+                return True, updated
+            return False, updated
+
+    return False, 0
+
+
 def _crawl_seed(
     seed: Seed,
     *,
@@ -235,6 +313,9 @@ def _crawl_seed(
     written_paths: list[Path] = []
     outcome = "ok"
     error_message: str | None = None
+    max_total_elements: int | None = None
+    max_visible_elements: int | None = None
+    consecutive_organic_wraps = 0
 
     print(f"[OLX {seed.mode}] Seed {seed.seed_name}")
 
@@ -262,6 +343,9 @@ def _crawl_seed(
 
         pages_fetched += 1
         print(f"[OLX {seed.mode}] Parse {seed.seed_name} page {page}/{max_pages}")
+        meta = parse_search_metadata(html)
+        max_total_elements = _max_optional_int(max_total_elements, meta.total_elements)
+        max_visible_elements = _max_optional_int(max_visible_elements, meta.visible_elements)
         listings = parse_search_results(html)
         _stamp_property_type(listings, seed.property_type)
 
@@ -276,24 +360,33 @@ def _crawl_seed(
             break
 
         # Check for pagination loop / wrapping (e.g. OLX repeating earlier pages)
-        page_ids = [str(item.get("source_listing_id") or "").strip() for item in listings]
-        page_ids = [pid for pid in page_ids if pid]
+        all_page_ids = [
+            pid for item in listings if (pid := str(item.get("source_listing_id") or "").strip())
+        ]
+        organic_ids = [
+            pid
+            for item in listings
+            if not item.get("is_promoted")
+            and (pid := str(item.get("source_listing_id") or "").strip())
+        ]
+        has_metadata = meta.total_pages is not None or meta.has_next is not None
 
-        if page > 1 and page_ids:
-            overlap = sum(1 for pid in page_ids if pid in seen_ids)
-            overlap_ratio = overlap / len(page_ids)
-            if overlap_ratio >= 0.6:
-                print(
-                    f"[OLX {seed.mode}] Pagination loop detected at {seed.seed_name} "
-                    f"page {page} ({overlap}/{len(page_ids)} duplicates, {overlap_ratio:.0%}), "
-                    "stopping this seed"
-                )
-                if raw_path.exists():
-                    raw_path.unlink()
-                outcome = "wrap"
-                break
+        wrapped, consecutive_organic_wraps = _check_pagination_wrap(
+            seed=seed,
+            page=page,
+            meta=meta,
+            all_page_ids=all_page_ids,
+            organic_ids=organic_ids,
+            seen_ids=seen_ids,
+            consecutive_organic_wraps=consecutive_organic_wraps,
+        )
+        if wrapped:
+            if raw_path.exists():
+                raw_path.unlink()
+            outcome = "wrap"
+            break
 
-        seen_ids.update(page_ids)
+        seen_ids.update(all_page_ids)
         parsed_path.parent.mkdir(parents=True, exist_ok=True)
         parsed_path.write_text(
             json.dumps(listings, ensure_ascii=False, indent=2) + "\n",
@@ -302,6 +395,24 @@ def _crawl_seed(
         written_paths.append(parsed_path)
         total_items += len(listings)
         print(f"Wrote {len(listings)} parsed listings to {parsed_path}")
+
+        if has_metadata and (
+            meta.has_next is False or (meta.total_pages is not None and page >= meta.total_pages)
+        ):
+            eff_visible = (
+                meta.visible_elements if meta.visible_elements is not None else max_visible_elements
+            )
+            eff_total = (
+                meta.total_elements if meta.total_elements is not None else max_total_elements
+            )
+            hit_ceiling = (eff_visible is not None and eff_visible > (eff_total or 1000)) or (
+                eff_total is not None
+                and eff_total >= 1000
+                and meta.total_pages is not None
+                and page >= meta.total_pages
+            )
+            outcome = "page_cap" if hit_ceiling else "ok"
+            break
     else:
         if max_pages > 0:
             outcome = "page_cap"
@@ -315,6 +426,8 @@ def _crawl_seed(
         pages_fetched=pages_fetched,
         unique_listings=len(seen_ids),
         error_message=error_message,
+        total_elements=max_total_elements,
+        visible_elements=max_visible_elements,
     )
     return pages_fetched, total_items, written_paths, seed_outcome
 
@@ -392,6 +505,7 @@ def run_crawl(
     mode: str,
     cities: list[str],
     property_types: list[str] | None = None,
+    dist_km: int | None = None,
     max_pages: int = 30,
     workers: int = 4,
     raw_dir: Path,
@@ -399,15 +513,22 @@ def run_crawl(
     snapshot_date: str,
     slice_on_cap: bool | None = None,
 ) -> CrawlSummary:
-    """Crawl OLX search seeds for a mode, slice saturated Krakow sale seeds, and write outputs."""
+    """Crawl OLX search seeds for a mode, slice saturated Krakow seeds, and write outputs."""
     start_time = time.monotonic()
     raw_dir.mkdir(parents=True, exist_ok=True)
     parsed_dir.mkdir(parents=True, exist_ok=True)
 
-    seeds = build_seeds(mode=mode, cities=cities, property_types=property_types)
+    seeds = build_seeds(
+        mode=mode,
+        cities=cities,
+        property_types=property_types,
+        dist_km=dist_km,
+    )
+    dist_info = f", dist_km={dist_km}" if dist_km else ""
     print(
         f"Starting OLX {mode} run for {snapshot_date} "
-        f"(pages={max_pages}, cities={len(cities)}, seeds={len(seeds)}, workers={workers})"
+        f"(pages={max_pages}, cities={len(cities)}, seeds={len(seeds)}, "
+        f"workers={workers}{dist_info})"
     )
 
     total_pages_fetched, written_paths, seed_outcomes = _crawl_seeds(
@@ -423,12 +544,19 @@ def run_crawl(
         slice_seeds: list[Seed] = []
         triggered_seeds: list[str] = []
         for seed, outcome in zip(seeds, seed_outcomes, strict=True):
-            if seed.mode == "sale" and seed.city == "krakow" and outcome.outcome == "page_cap":
+            is_capped = outcome.outcome == "page_cap" or (
+                outcome.visible_elements is not None
+                and outcome.visible_elements > (outcome.total_elements or 1000)
+            )
+            if seed.city == "krakow" and seed.mode in {"rent", "sale"} and is_capped:
                 triggered_seeds.append(seed.seed_name)
-                slice_seeds.extend(build_price_band_seeds(seed))
+                bands = (
+                    DEFAULT_RENT_PRICE_BANDS if seed.mode == "rent" else DEFAULT_SALE_PRICE_BANDS
+                )
+                slice_seeds.extend(build_price_band_seeds(seed, price_bands=bands))
         if slice_seeds:
             print(
-                f"[OLX {mode}] Slicing saturated Krakow sale seeds "
+                f"[OLX {mode}] Slicing saturated Krakow {mode} seeds "
                 f"({', '.join(triggered_seeds)}) into {len(slice_seeds)} price-band seeds"
             )
             slice_pages, slice_paths, slice_outcomes = _crawl_seeds(
@@ -510,7 +638,16 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Space- or comma-separated list of cities to crawl. "
-            "Defaults to Kraków + 6 municipalities."
+            "Defaults to krakow (with 30 km search radius)."
+        ),
+    )
+    parser.add_argument(
+        "--dist",
+        type=int,
+        default=None,
+        help=(
+            f"Search radius in km appended as search[dist]. "
+            f"Defaults to {DEFAULT_DIST_KM} when crawling only krakow; set 0 to disable."
         ),
     )
     parser.add_argument(
@@ -539,6 +676,13 @@ def main() -> None:
     else:
         cities = DEFAULT_CITIES
 
+    if args.dist is not None:
+        dist_km: int | None = args.dist if args.dist > 0 else None
+    elif cities == ["krakow"]:
+        dist_km = DEFAULT_DIST_KM
+    else:
+        dist_km = None
+
     raw_dir = args.raw_dir or Path(f"data/raw/{snapshot_date}")
     parsed_dir = args.parsed_dir or Path(f"data/parsed/{snapshot_date}")
 
@@ -549,6 +693,7 @@ def main() -> None:
         summary = run_crawl(
             mode=mode,
             cities=cities,
+            dist_km=dist_km,
             max_pages=args.pages,
             workers=args.workers,
             raw_dir=raw_dir,

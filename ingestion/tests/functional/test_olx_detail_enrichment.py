@@ -2252,3 +2252,161 @@ def test_given_input_cli_when_db_persistence_fails_then_best_effort_still_writes
     enriched = json.loads(output_path.read_text(encoding="utf-8"))
     assert len(enriched) == 1
     assert enriched[0]["area_sqm"] == 44.0
+
+
+def test_fetch_existing_listing_ids_is_mode_scoped(monkeypatch, tmp_path: Path) -> None:
+    import duckdb
+
+    db_path = tmp_path / "mode_scoped_details.duckdb"
+    now = datetime.now(UTC)
+
+    def _ts(days_ago: int) -> str:
+        return (now - timedelta(days=days_ago)).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+    enrich.record_detail_fetches(
+        [
+            {
+                "source": "olx",
+                "source_listing_id": "olx-shared",
+                "mode": "rent",
+                "detail_json": {"area_sqm": 42.0},
+                "fetched_at": _ts(1),
+                "fetch_status": "ok",
+            },
+            {
+                "source": "olx",
+                "source_listing_id": "olx-sale-only",
+                "mode": "sale",
+                "detail_json": {"area_sqm": 60.0},
+                "fetched_at": _ts(1),
+                "fetch_status": "ok",
+            },
+            {
+                "source": "olx",
+                "source_listing_id": "olx-legacy-null",
+                "mode": None,
+                "detail_json": {"area_sqm": 50.0},
+                "fetched_at": _ts(1),
+                "fetch_status": "ok",
+            },
+            {
+                "source": "olx",
+                "source_listing_id": "olx-stale-in-sale",
+                "mode": "rent",
+                "detail_json": {"area_sqm": 35.0},
+                "fetched_at": _ts(1),
+                "fetch_status": "ok",
+            },
+            {
+                "source": "olx",
+                "source_listing_id": "olx-stale-in-sale",
+                "mode": "sale",
+                "detail_json": {"area_sqm": 35.0},
+                "fetched_at": _ts(20),
+                "fetch_status": "ok",
+            },
+        ],
+        database=db_path,
+    )
+
+    assert enrich.fetch_existing_listing_ids(database=db_path, mode="rent") == {
+        "olx-shared",
+        "olx-legacy-null",
+        "olx-stale-in-sale",
+    }
+    assert enrich.fetch_existing_listing_ids(database=db_path, mode="sale") == {
+        "olx-sale-only",
+        "olx-legacy-null",
+        "olx-stale-in-sale",
+    }
+    assert enrich.fetch_existing_listing_ids(database=db_path, mode="sale", stale_days=14) == {
+        "olx-sale-only",
+        "olx-legacy-null",
+    }
+    assert enrich.fetch_existing_listing_ids(database=db_path, mode="rent", stale_days=14) == {
+        "olx-shared",
+        "olx-legacy-null",
+        "olx-stale-in-sale",
+    }
+    assert enrich.fetch_existing_listing_ids(database=db_path) == {
+        "olx-shared",
+        "olx-sale-only",
+        "olx-legacy-null",
+        "olx-stale-in-sale",
+    }
+
+    # CLI with --mode sale --only-new must NOT skip olx-shared (only fetched under mode='rent').
+    input_path = tmp_path / "sale_input.json"
+    output_path = tmp_path / "sale_output.json"
+    input_path.write_text(
+        json.dumps(
+            [
+                {
+                    "source": "olx",
+                    "source_listing_id": "olx-shared",
+                    "source_url": "https://www.olx.pl/d/oferta/shared-ID1.html",
+                },
+                {
+                    "source": "olx",
+                    "source_listing_id": "olx-sale-only",
+                    "source_url": "https://www.olx.pl/d/oferta/sale-ID2.html",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    fetched_urls: list[str] = []
+
+    def _fake_fetch(url: str, *_args, **_kwargs) -> str:
+        fetched_urls.append(url)
+        return "<html><body><p data-nx-name='P3'>Powierzchnia: 43 m²</p></body></html>"
+
+    monkeypatch.setattr(enrich, "_fetch_html", _fake_fetch)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "enrich_olx",
+            "--input",
+            str(input_path),
+            "--output",
+            str(output_path),
+            "--mode",
+            "sale",
+            "--only-new",
+            "--pause-ms",
+            "0",
+            "--database",
+            str(db_path),
+        ],
+    )
+    enrich.main()
+    assert fetched_urls == ["https://www.olx.pl/d/oferta/shared-ID1.html"]
+
+    # Fallback tables when bronze.listing_details is absent should also respect mode scoping.
+    fallback_db = str(tmp_path / "fallback_mode_scoped.duckdb")
+    con = duckdb.connect(fallback_db)
+    con.execute("CREATE SCHEMA silver;")
+    con.execute(
+        "CREATE TABLE silver.listing_identity "
+        "(source VARCHAR, source_listing_id VARCHAR, mode VARCHAR);"
+    )
+    con.execute(
+        "INSERT INTO silver.listing_identity VALUES "
+        "('olx', 'sil-rent', 'rent'), ('olx', 'sil-sale', 'sale');"
+    )
+    con.execute("CREATE SCHEMA bronze;")
+    con.execute("CREATE TABLE bronze.rent_bronze (source VARCHAR, source_listing_id VARCHAR);")
+    con.execute("CREATE TABLE bronze.sale_bronze (source VARCHAR, source_listing_id VARCHAR);")
+    con.execute("INSERT INTO bronze.rent_bronze VALUES ('olx', 'br-rent');")
+    con.execute("INSERT INTO bronze.sale_bronze VALUES ('olx', 'br-sale');")
+    con.close()
+
+    assert enrich.fetch_existing_listing_ids(database=fallback_db, mode="rent") == {
+        "sil-rent",
+        "br-rent",
+    }
+    assert enrich.fetch_existing_listing_ids(database=fallback_db, mode="sale") == {
+        "sil-sale",
+        "br-sale",
+    }

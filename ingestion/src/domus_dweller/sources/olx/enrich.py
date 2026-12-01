@@ -244,6 +244,7 @@ def fetch_existing_listing_ids(
     database: str | Path = "my_db",
     token: str | None = None,
     stale_days: int | None = None,
+    mode: str | None = None,
 ) -> set[str]:
     """Retrieve existing source_listing_ids from MotherDuck or local DuckDB.
 
@@ -260,6 +261,7 @@ def fetch_existing_listing_ids(
             f"could not connect to database {str(database)!r} for --only-new lookup: {exc}"
         ) from exc
 
+    scoped_mode = mode if mode in {"rent", "sale"} else None
     existing_ids: set[str] = set()
     query_errors: list[str] = []
     try:
@@ -273,33 +275,65 @@ def fetch_existing_listing_ids(
             pass
 
         if has_details_table:
+            mode_clause = " AND (mode = ? OR mode IS NULL)" if scoped_mode else ""
+            base_params: list[Any] = [scoped_mode] if scoped_mode else []
             if stale_days is not None and stale_days > 0:
                 sql = (
                     "SELECT source_listing_id FROM bronze.listing_details "
-                    "WHERE source = 'olx' AND fetch_status = 'ok' "
+                    f"WHERE source = 'olx' AND fetch_status = 'ok'{mode_clause} "
                     "GROUP BY source_listing_id "
                     "HAVING MAX(fetched_at) >= "
                     "(CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - (? * INTERVAL '1 day')"
                 )
-                rows = con.execute(sql, [int(stale_days)]).fetchall()
+                rows = con.execute(sql, [*base_params, int(stale_days)]).fetchall()
             else:
                 sql = (
                     "SELECT DISTINCT source_listing_id FROM bronze.listing_details "
-                    "WHERE source = 'olx' AND fetch_status = 'ok'"
+                    f"WHERE source = 'olx' AND fetch_status = 'ok'{mode_clause}"
                 )
-                rows = con.execute(sql).fetchall()
+                rows = con.execute(sql, base_params).fetchall()
             existing_ids.update(str(row[0]).strip() for row in rows if row[0])
         else:
-            for sql in (
-                (
-                    "SELECT DISTINCT source_listing_id FROM silver.listing_identity "
-                    "WHERE source = 'olx'"
-                ),
-                "SELECT DISTINCT source_listing_id FROM bronze.rent_bronze WHERE source = 'olx'",
-                "SELECT DISTINCT source_listing_id FROM bronze.sale_bronze WHERE source = 'olx'",
-            ):
+            fallback_queries: list[tuple[str, list[Any]]] = []
+            if scoped_mode:
+                fallback_queries.extend(
+                    [
+                        (
+                            "SELECT DISTINCT source_listing_id FROM silver.listing_identity "
+                            "WHERE source = 'olx' AND mode = ?",
+                            [scoped_mode],
+                        ),
+                        (
+                            f"SELECT DISTINCT source_listing_id FROM bronze.{scoped_mode}_bronze "
+                            "WHERE source = 'olx'",
+                            [],
+                        ),
+                    ]
+                )
+            else:
+                fallback_queries.extend(
+                    [
+                        (
+                            "SELECT DISTINCT source_listing_id FROM silver.listing_identity "
+                            "WHERE source = 'olx'",
+                            [],
+                        ),
+                        (
+                            "SELECT DISTINCT source_listing_id FROM bronze.rent_bronze "
+                            "WHERE source = 'olx'",
+                            [],
+                        ),
+                        (
+                            "SELECT DISTINCT source_listing_id FROM bronze.sale_bronze "
+                            "WHERE source = 'olx'",
+                            [],
+                        ),
+                    ]
+                )
+
+            for sql, params in fallback_queries:
                 try:
-                    rows = con.execute(sql).fetchall()
+                    rows = con.execute(sql, params).fetchall()
                 except Exception as exc:  # table may not exist yet
                     query_errors.append(f"{sql.split(' FROM ')[1].split()[0]}: {exc}")
                     continue
@@ -846,6 +880,8 @@ def main() -> None:
         lookup_kwargs: dict[str, Any] = {"database": lookup_database}
         if args.stale_days is not None:
             lookup_kwargs["stale_days"] = args.stale_days
+        if args.mode in {"rent", "sale"}:
+            lookup_kwargs["mode"] = args.mode
         try:
             existing_ids = fetch_existing_listing_ids(**lookup_kwargs)
         except EnrichmentDatabaseError as exc:

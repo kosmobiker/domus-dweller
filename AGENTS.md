@@ -14,10 +14,10 @@ Execution checklist: [docs/agent-todos.md](/home/user/domus-dweller/docs/agent-t
 - Daily ingestion is the default cadence for v1.
 - Seller classification is mandatory: every listing should be labeled at least as `private`, `professional`, or `unknown`.
 - Current active source is OLX only; Otodom remains deferred until OLX flow is fully stable and Silver sync is robust.
-- Bronze storage target is MotherDuck (DuckDB) Bronze tables (`bronze.rent_bronze`, `bronze.sale_bronze`, and append-only `bronze.listing_details` for detail-page facts; implemented in bootstrap/enrich/staging, awaiting local enrichment backfill in prod `my_db`).
+- Bronze storage target is MotherDuck (DuckDB) Bronze tables (`bronze.rent_bronze`, `bronze.sale_bronze`, and append-only `bronze.listing_details` for detail-page facts).
 - Silver storage target is MotherDuck (DuckDB) Silver tables (`silver.listing_identity`, `silver.listing_versions`, `silver.listing_current`).
 - Do not require Neon environment variables for current bootstrap/ingest flows.
-- Search-page parsing stays in the GitHub Actions runtime flow. Detail-page enrichment is best-effort in GHA and reliable only via the local `make enrich-local` path (`bronze.listing_details`); do not depend on GHA detail enrichment.
+- Search-page parsing stays in the GitHub Actions runtime flow (`krakow` + `search[dist]=30`, capturing native and OLX-hosted syndicated listings via `ad["url"]` and ignoring `expansionListing`). Detail-page enrichment runs `--only-new` in GHA (`daily-olx-enrich`, `continue-on-error: true`) with `make enrich-local` as the reliable local backfill/recovery path (`bronze.listing_details`); do not depend solely on GHA detail enrichment for large bursts.
 - Every listing row must carry `property_type` (`flat`, `house`, `room`) and `property_type_source` (`mieszkania`, `domy`, `pokoje`). Losing them makes flats, houses, and rooms indistinguishable downstream; detail URLs (`/d/oferta/...-CID...`) do not preserve the category path.
 - Never treat a successful job as evidence of good data. Coverage is measured: coordinates ≥85% and district ≥80% of active listings before Gold/map work. `seller_segment` null counts are meaningless (`COALESCE(..., 'unknown')`); report the value distribution.
 - A partial crawl day must not advance the Silver snapshot or delist listings.

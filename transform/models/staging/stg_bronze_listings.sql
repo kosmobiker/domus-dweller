@@ -25,13 +25,22 @@ rent_health AS (
         (prior_days < 3) OR (daily_count >= 0.6 * trailing_7d_median) as is_healthy
     FROM rent_baseline
 ),
-latest_rent AS (
+rent_ranked AS (
     SELECT
-        COALESCE(
-            MAX(CASE WHEN is_healthy THEN snapshot_date END),
-            MAX(snapshot_date)
-        ) as max_date
+        snapshot_date,
+        DENSE_RANK() OVER (ORDER BY snapshot_date DESC) as snapshot_rank
     FROM rent_health
+    WHERE is_healthy
+),
+healthy_rent_window AS (
+    SELECT snapshot_date
+    FROM rent_ranked
+    WHERE snapshot_rank <= 2
+    UNION
+    SELECT snapshot_date
+    FROM (SELECT MAX(snapshot_date) as snapshot_date FROM rent_health) fallback
+    WHERE snapshot_date IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM rent_ranked)
 ),
 sale_daily AS (
     SELECT
@@ -60,13 +69,22 @@ sale_health AS (
         (prior_days < 3) OR (daily_count >= 0.6 * trailing_7d_median) as is_healthy
     FROM sale_baseline
 ),
-latest_sale AS (
+sale_ranked AS (
     SELECT
-        COALESCE(
-            MAX(CASE WHEN is_healthy THEN snapshot_date END),
-            MAX(snapshot_date)
-        ) as max_date
+        snapshot_date,
+        DENSE_RANK() OVER (ORDER BY snapshot_date DESC) as snapshot_rank
     FROM sale_health
+    WHERE is_healthy
+),
+healthy_sale_window AS (
+    SELECT snapshot_date
+    FROM sale_ranked
+    WHERE snapshot_rank <= 2
+    UNION
+    SELECT snapshot_date
+    FROM (SELECT MAX(snapshot_date) as snapshot_date FROM sale_health) fallback
+    WHERE snapshot_date IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM sale_ranked)
 ),
 rent_raw AS (
     SELECT 
@@ -78,7 +96,7 @@ rent_raw AS (
         payload_hash,
         TRY_CAST(raw_json AS JSON) as j
     FROM {{ source('bronze', 'rent_bronze') }}
-    WHERE snapshot_date = (SELECT max_date FROM latest_rent)
+    WHERE snapshot_date IN (SELECT snapshot_date FROM healthy_rent_window)
 ),
 sale_raw AS (
     SELECT 
@@ -90,7 +108,7 @@ sale_raw AS (
         payload_hash,
         TRY_CAST(raw_json AS JSON) as j
     FROM {{ source('bronze', 'sale_bronze') }}
-    WHERE snapshot_date = (SELECT max_date FROM latest_sale)
+    WHERE snapshot_date IN (SELECT snapshot_date FROM healthy_sale_window)
 ),
 combined_raw AS (
     SELECT * FROM rent_raw
@@ -303,6 +321,7 @@ SELECT * EXCLUDE(snapshot_date, payload_hash) FROM normalized
 QUALIFY ROW_NUMBER() OVER(
     PARTITION BY source, source_listing_id, mode 
     ORDER BY 
+        snapshot_date DESC,
         (
             CASE WHEN price_total IS NOT NULL THEN 1 ELSE 0 END +
             CASE WHEN area_sqm IS NOT NULL THEN 1 ELSE 0 END +

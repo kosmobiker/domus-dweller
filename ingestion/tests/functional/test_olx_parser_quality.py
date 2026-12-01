@@ -1,6 +1,7 @@
 import json
 
 from domus_dweller.sources.olx.parser import (
+    SearchPageMetadata,
     _extract_area_sqm,
     _extract_building_floors,
     _extract_floor_from_text,
@@ -10,9 +11,12 @@ from domus_dweller.sources.olx.parser import (
     _extract_rooms_from_text,
     _extract_yes_no,
     _seller_segment_from_text,
+    extract_search_metadata_from_tree,
     parse_detail_page,
+    parse_search_metadata,
     parse_search_results,
 )
+from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
 
 def test_given_olx_seller_labels_when_parsing_then_segments_are_normalized() -> None:
@@ -930,3 +934,399 @@ def test_given_jsonld_page_city_and_prerendered_city_then_listing_city_wins() ->
     assert listings[0]["district"] == "Bieżanów-Prokocim"
     assert listings[0]["latitude"] is None
     assert listings[0]["longitude"] == 19.99
+
+
+def test_given_two_listing_grids_when_parsing_then_only_primary_grid_is_returned() -> None:
+    raw_html = """
+    <html><body>
+      <div data-testid="listing-grid">
+        <div data-cy="l-card" id="1001">
+          <a data-testid="card-title-link" href="/d/oferta/real-krakow-CID3-ID1Real1.html">
+            <h4>Real Krakow Listing</h4>
+          </a>
+          <p data-testid="ad-price">520 000 zł</p>
+          <span>Osoba prywatna</span>
+        </div>
+      </div>
+      <div data-testid="listing-grid">
+        <div data-cy="l-card" id="2001">
+          <a data-testid="card-title-link" href="/d/oferta/opole-exp-CID3-ID2Exp01.html">
+            <h4>Expansion Opole 1</h4>
+          </a>
+          <p data-testid="ad-price">300 000 zł</p>
+        </div>
+        <div data-cy="l-card" id="2002">
+          <a data-testid="card-title-link" href="/d/oferta/rybnik-exp-CID3-ID2Exp02.html">
+            <h4>Expansion Rybnik 2</h4>
+          </a>
+          <p data-testid="ad-price">250 000 zł</p>
+        </div>
+        <article data-cy="l-card" id="2003">
+          <a data-testid="card-title-link" href="/d/oferta/mielec-exp-CID3-ID2Exp03.html">
+            <h4>Expansion Mielec 3</h4>
+          </a>
+          <p data-testid="ad-price">280 000 zł</p>
+        </article>
+      </div>
+    </body></html>
+    """
+
+    listings = parse_search_results(raw_html)
+
+    assert [listing["source_listing_id"] for listing in listings] == ["olx-1Real1"]
+    assert listings[0]["title"] == "Real Krakow Listing"
+    assert "source_numeric_id" not in listings[0]
+
+
+def test_given_zero_total_elements_or_empty_ads_with_expansion_grid_then_returns_empty() -> None:
+    def _build_html(state_dict: dict) -> str:
+        state_json = json.dumps(json.dumps(state_dict))
+        return f"""
+        <html><body>
+          <div data-testid="listing-grid"></div>
+          <div data-testid="listing-grid">
+            <div data-cy="l-card" id="3001">
+              <a data-testid="card-title-link" href="/d/oferta/opole-CID3-ID3Exp01.html">
+                <h4>Expansion Offer Opole</h4>
+              </a>
+              <p data-testid="ad-price">400 000 zł</p>
+            </div>
+            <div data-cy="l-card" id="3002">
+              <a data-testid="card-title-link" href="/d/oferta/mielec-CID3-ID3Exp02.html">
+                <h4>Expansion Offer Mielec</h4>
+              </a>
+              <p data-testid="ad-price">450 000 zł</p>
+            </div>
+          </div>
+          <script>window.__PRERENDERED_STATE__ = {state_json};</script>
+        </body></html>
+        """
+
+    zero_total_html = _build_html(
+        {
+            "listing": {
+                "listing": {
+                    "totalElements": 0,
+                    "visibleElements": 0,
+                    "totalPages": 0,
+                    "pageNumber": 0,
+                    "ads": [],
+                    "expansionListing": {
+                        "ads": [{"id": 3001}, {"id": 3002}],
+                    },
+                }
+            }
+        }
+    )
+    empty_page_html = _build_html(
+        {
+            "listing": {
+                "listing": {
+                    "totalElements": 15,
+                    "visibleElements": 15,
+                    "totalPages": 1,
+                    "pageNumber": 2,
+                    "ads": [],
+                    "expansionListing": {
+                        "ads": [{"id": 3001}, {"id": 3002}],
+                    },
+                }
+            }
+        }
+    )
+
+    assert parse_search_results(zero_total_html) == []
+    assert parse_search_results(empty_page_html) == []
+
+
+def test_given_otodom_syndicated_cards_when_prerendered_has_olx_url_then_captured() -> None:
+    state_dict = {
+        "listing": {
+            "listing": {
+                "totalElements": 3,
+                "visibleElements": 3,
+                "totalPages": 1,
+                "pageNumber": 0,
+                "ads": [
+                    {
+                        "id": 999001,
+                        "url": "https://www.olx.pl/d/oferta/flat-CID3-ID1bMxUJ.html",
+                        "externalUrl": "https://www.otodom.pl/pl/oferta/flat-ID4AKsb.html",
+                        "title": "Przestronne mieszkanie Grzegórzki",
+                        "description": "Opis syndykowany<br />Druga linia",
+                        "isBusiness": True,
+                        "isPromoted": True,
+                        "promotion": {"highlighted": True, "top_ad": True},
+                        "user": {"name": "Agencja Wawel"},
+                        "price": {
+                            "regularPrice": {"value": 817500, "currencyCode": "PLN"},
+                            "displayValue": "817 500 zł",
+                        },
+                        "location": {
+                            "cityName": "Kraków",
+                            "districtName": "Grzegórzki",
+                            "pathName": "Małopolskie, Kraków, Grzegórzki",
+                        },
+                        "map": {"lat": 50.061, "lon": 19.937},
+                        "params": [
+                            {"name": "Powierzchnia", "value": "54,50 m²"},
+                            {"name": "Liczba pokoi", "value": "3 pokoje"},
+                            {"name": "Poziom", "value": "4"},
+                            {"name": "Cena za m²", "value": "15000 zł/m²"},
+                            {"name": "Rodzaj zabudowy", "value": "Apartamentowiec"},
+                            {"name": "Rynek", "value": "Pierwotny"},
+                            {"name": "Umeblowane", "value": "Nie"},
+                            {"name": "Czynsz (dodatkowo)", "value": "550 zł"},
+                        ],
+                    },
+                    {
+                        "id": 999002,
+                        "url": "/d/oferta/relative-CID3-ID1bMxUK.html",
+                        "externalUrl": "https://www.otodom.pl/pl/oferta/rel-ID4AKsc.html",
+                        "title": "Kawalerka Nowa Huta",
+                        "isBusiness": False,
+                        "isPromoted": False,
+                        "promotion": {"highlighted": False, "top_ad": True},
+                        "user": {"name": "Jan Nowak"},
+                        "price": {"regularPrice": {"value": 420000, "currencyCode": "PLN"}},
+                        "location": {"cityName": "Kraków", "districtName": "Nowa Huta"},
+                        "map": {"lat": 50.072, "lon": 20.037},
+                        "params": [
+                            {"name": "Rodzaj zabudowy", "value": "Blok"},
+                            {"name": "Rynek", "value": "Wtórny"},
+                            {"name": "Umeblowane", "value": "Tak"},
+                        ],
+                    },
+                    {
+                        "id": 999003,
+                        "url": "https://www.olx.pl/d/oferta/organic-CID3-ID1bMxUL.html",
+                        "title": "Mieszkanie bez promocji",
+                        "isBusiness": False,
+                        "isPromoted": False,
+                        "promotion": {"highlighted": False, "top_ad": False},
+                        "price": {"regularPrice": {"value": 2400, "currencyCode": "PLN"}},
+                    },
+                ],
+            }
+        }
+    }
+    state_json = json.dumps(json.dumps(state_dict, ensure_ascii=False), ensure_ascii=False)
+    raw_html = f"""
+    <html><body>
+      <div data-testid="listing-grid">
+        <div data-cy="l-card" id="999001">
+          <a data-testid="card-title-link" href="https://www.otodom.pl/pl/oferta/flat-ID4AKsb.html">
+            <h4>Przestronne mieszkanie Grzegórzki</h4>
+          </a>
+        </div>
+        <div data-cy="l-card" id="999002">
+          <a data-testid="card-title-link" href="https://www.otodom.pl/pl/oferta/rel-ID4AKsc.html">
+            <h4>Kawalerka Nowa Huta</h4>
+          </a>
+        </div>
+        <div data-cy="l-card" id="999003">
+          <a data-testid="card-title-link" href="/d/oferta/organic-CID3-ID1bMxUL.html">
+            <h4>Mieszkanie bez promocji</h4>
+          </a>
+        </div>
+      </div>
+      <script>window.__PRERENDERED_STATE__ = {state_json};</script>
+    </body></html>
+    """
+
+    listings = parse_search_results(raw_html)
+
+    assert [item["source_listing_id"] for item in listings] == [
+        "olx-1bMxUL",
+        "olx-1bMxUJ",
+        "olx-1bMxUK",
+    ]
+
+    organic = listings[0]
+    assert organic["is_promoted"] is False
+    assert "source_numeric_id" not in organic
+
+    syndicated = listings[1]
+    assert syndicated["source"] == "olx"
+    assert syndicated["source_listing_id"] == "olx-1bMxUJ"
+    assert syndicated["source_url"] == "https://www.olx.pl/d/oferta/flat-CID3-ID1bMxUJ.html"
+    assert syndicated["title"] == "Przestronne mieszkanie Grzegórzki"
+    assert syndicated["description"] == "Opis syndykowany\nDruga linia"
+    assert syndicated["price_total"] == 817500.0
+    assert syndicated["currency"] == "PLN"
+    assert syndicated["area_sqm"] == 54.5
+    assert syndicated["rooms"] == 3.0
+    assert syndicated["floor"] == "4"
+    assert syndicated["price_per_sqm_source"] == 15000.0
+    assert syndicated["latitude"] == 50.061
+    assert syndicated["longitude"] == 19.937
+    assert syndicated["city"] == "Kraków"
+    assert syndicated["district"] == "Grzegórzki"
+    assert syndicated["building_type"] == "Apartamentowiec"
+    assert syndicated["market_type"] == "Pierwotny"
+    assert syndicated["furnished"] is False
+    assert syndicated["rent_additional"] == 550.0
+    assert syndicated["rent_additional_currency"] == "PLN"
+    assert syndicated["seller_segment"] == "professional"
+    assert syndicated["seller_name"] == "Agencja Wawel"
+    assert syndicated["is_promoted"] is True
+    assert "source_numeric_id" not in syndicated
+
+    rel_syndicated = listings[2]
+    assert rel_syndicated["source_listing_id"] == "olx-1bMxUK"
+    assert rel_syndicated["source_url"] == "https://www.olx.pl/d/oferta/relative-CID3-ID1bMxUK.html"
+    assert rel_syndicated["building_type"] == "Blok"
+    assert rel_syndicated["market_type"] == "Wtórny"
+    assert rel_syndicated["furnished"] is True
+    assert rel_syndicated["seller_name"] == "Jan Nowak"
+    assert rel_syndicated["is_promoted"] is True
+    assert "source_numeric_id" not in rel_syndicated
+
+
+def test_given_search_html_when_parsing_metadata_then_pagination_and_counts_extracted() -> None:
+    def _wrap_state(state_dict: dict) -> str:
+        state_json = json.dumps(json.dumps(state_dict))
+        return (
+            f"<html><body><script>window.__PRERENDERED_STATE__ = {state_json};</script>"
+            "</body></html>"
+        )
+
+    normal_html = _wrap_state(
+        {
+            "listing": {
+                "listing": {
+                    "totalElements": 1000,
+                    "visibleElements": 3287,
+                    "totalPages": 25,
+                    "pageNumber": 0,
+                    "links": {
+                        "first": "https://www.olx.pl/api/v1/offers?offset=0",
+                        "next": "https://www.olx.pl/api/v1/offers?offset=40",
+                    },
+                    "ads": [{"id": 1}, {"id": 2}],
+                    "expansionListing": None,
+                }
+            }
+        }
+    )
+    assert parse_search_metadata(normal_html) == SearchPageMetadata(
+        total_elements=1000,
+        visible_elements=3287,
+        total_pages=25,
+        page_number=0,
+        has_next=True,
+        ads_count=2,
+        expansion_ads_count=None,
+    )
+    assert extract_search_metadata_from_tree(HTMLParser(normal_html)) == SearchPageMetadata(
+        total_elements=1000,
+        visible_elements=3287,
+        total_pages=25,
+        page_number=0,
+        has_next=True,
+        ads_count=2,
+        expansion_ads_count=None,
+    )
+
+    last_page_html = _wrap_state(
+        {
+            "listing": {
+                "listing": {
+                    "totalElements": 82,
+                    "visibleElements": 82,
+                    "totalPages": 3,
+                    "pageNumber": 2,
+                    "links": {
+                        "first": "https://www.olx.pl/api/v1/offers?offset=0",
+                        "previous": "https://www.olx.pl/api/v1/offers?offset=40",
+                    },
+                    "ads": [{"id": 81}, {"id": 82}],
+                }
+            }
+        }
+    )
+    last_meta = parse_search_metadata(last_page_html)
+    assert last_meta.has_next is False
+    assert last_meta.page_number == 2
+    assert last_meta.total_pages == 3
+
+    expansion_html = _wrap_state(
+        {
+            "listing": {
+                "listing": {
+                    "totalElements": 0,
+                    "visibleElements": 0,
+                    "totalPages": 0,
+                    "pageNumber": 0,
+                    "links": {},
+                    "ads": [],
+                    "expansionListing": {"ads": [{"id": 901}, {"id": 902}]},
+                }
+            }
+        }
+    )
+    exp_meta = parse_search_metadata(expansion_html)
+    assert exp_meta.total_elements == 0
+    assert exp_meta.ads_count == 0
+    assert exp_meta.expansion_ads_count == 2
+    assert exp_meta.has_next is False
+
+    no_state_meta = parse_search_metadata("<html><body><div>no state</div></body></html>")
+    assert no_state_meta == SearchPageMetadata(
+        total_elements=None,
+        visible_elements=None,
+        total_pages=None,
+        page_number=None,
+        has_next=None,
+        ads_count=None,
+        expansion_ads_count=None,
+    )
+
+
+def test_given_prerendered_ads_with_non_olx_url_or_missing_url_then_handled_safely() -> None:
+    state_dict = {
+        "listing": {
+            "listing": {
+                "totalElements": 2,
+                "ads": [
+                    {
+                        "id": "19ShY0",
+                        "title": "Enriched Card Without Url",
+                        "user": {"name": "   "},
+                        "isPromoted": False,
+                        "params": [
+                            {"name": "Rodzaj zabudowy", "value": "Kamienica"},
+                            {"name": "Czynsz (dodatkowo)", "value": "700 zł"},
+                        ],
+                    },
+                    {
+                        "id": 888999,
+                        "url": "https://www.otodom.pl/pl/oferta/offsite-ID4XYZ.html",
+                        "title": "Offsite ad",
+                    },
+                ],
+            }
+        }
+    }
+    state_json = json.dumps(json.dumps(state_dict))
+    raw_html = f"""
+    <html><body>
+      <div data-testid="listing-grid">
+        <article data-cy="l-card" data-id="olx-19ShY0">
+          <a href="https://www.olx.pl/d/oferta/card-CID3-ID19ShY0.html">Card Title</a>
+          <p>2 500 zł</p>
+        </article>
+      </div>
+      <script>window.__PRERENDERED_STATE__ = {state_json};</script>
+    </body></html>
+    """
+
+    listings = parse_search_results(raw_html)
+
+    assert len(listings) == 1
+    assert listings[0]["source_listing_id"] == "olx-19ShY0"
+    assert listings[0]["building_type"] == "Kamienica"
+    assert listings[0]["rent_additional"] == 700.0
+    assert listings[0]["rent_additional_currency"] == "PLN"
+    assert "seller_name" not in listings[0]
+    assert listings[0]["is_promoted"] is False
