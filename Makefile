@@ -1,4 +1,4 @@
-.PHONY: lint test data verify daily-olx-rent daily-olx-sale daily-olx daily-olx-parse daily-olx-enrich daily-olx-sink-motherduck motherduck-bootstrap silver-sync enrich-local
+.PHONY: lint test data verify daily-olx-rent daily-olx-sale daily-olx daily-olx-parse daily-olx-enrich daily-olx-sink-motherduck motherduck-bootstrap h3-sync silver-sync enrich-local
 
 COV_MIN := 90
 UA := Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36
@@ -74,7 +74,10 @@ daily-olx-sink-motherduck:
 motherduck-bootstrap:
 	uv run python -m domus_dweller.sinks.motherduck_bootstrap --database "$(MD_DATABASE)"
 
-silver-sync:
+h3-sync:
+	uv run python -m domus_dweller.geo.h3_index --database "$(MD_DATABASE)"
+
+silver-sync: h3-sync
 	cd transform && uv run dbt deps && uv run dbt build --target prod
 
 enrich-local:

@@ -79,7 +79,13 @@ def test_bootstrap_local_duckdb_creates_bronze_tables_idempotently(tmp_path: Pat
     ]
     con.close()
 
-    assert tables == {"rent_bronze", "sale_bronze", "listing_details"}
+    assert tables == {
+        "rent_bronze",
+        "sale_bronze",
+        "listing_details",
+        "coord_h3_index",
+        "h3_cell_geometry",
+    }
     assert detail_columns == [
         "source",
         "source_listing_id",

@@ -5,6 +5,8 @@ import sys
 import duckdb
 from dotenv import load_dotenv
 
+from domus_dweller.geo.h3_index import ensure_h3_tables
+
 
 def bootstrap_motherduck(*, database: str = "my_db", token: str | None = None) -> None:
     """
@@ -73,6 +75,9 @@ def bootstrap_motherduck(*, database: str = "my_db", token: str | None = None) -
             );
         """)
         print("Bronze table ensured: bronze.listing_details")
+
+        ensure_h3_tables(con)
+        print("Bronze H3 tables ensured: bronze.coord_h3_index, bronze.h3_cell_geometry")
 
         print("Bronze tables ensured.")
     finally:

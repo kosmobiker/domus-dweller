@@ -10,6 +10,12 @@ models:
   domus_dweller:
     staging:
       +materialized: view
+    intermediate:
+      +schema: silver
+      +materialized: table
     silver:
       +schema: silver
+      +materialized: table
+    gold:
+      +schema: gold
       +materialized: table

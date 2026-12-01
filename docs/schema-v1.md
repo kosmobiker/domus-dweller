@@ -42,6 +42,10 @@ Rules:
 - `max_consecutive_403=8` remains enabled as a protective soft-stop circuit breaker (records `http_403`, flushes records, exits 0)
 - search-page fact rows are never mutated by enrichment
 
+#### `bronze.coord_h3_index` & `bronze.h3_cell_geometry` (Python-populated via `domus_dweller.geo.h3_index`)
+- `bronze.coord_h3_index`: maps deterministic `coord_key` (`ROUND(latitude, 6), ROUND(longitude, 6)`) to `h3_cell_res8` and `h3_cell_res9` (computed via Python `h3` before `dbt build`).
+- `bronze.h3_cell_geometry`: precomputed H3 cell metadata (`h3_cell`, `resolution`, `parent_res8`, `center_lat`, `center_lon`, closed deck.gl `[lon, lat]` `polygon_lonlat_json`, `geojson_geometry`).
+
 ### Silver Layer
 
 Generated and managed entirely by `dbt-core` (`dbt run`, `dbt snapshot`, and `dbt build`). Primary keys generally involve `(source, source_listing_id, mode)`. (Note: live prod `my_db` still reflects the pre-branch Silver schema until the current branch is deployed; first post-deploy `silver-sync` will `ALTER TABLE ADD COLUMN property_type` and perform a one-time active-catalog version rollover due to expanded `check_cols`.)
@@ -101,30 +105,39 @@ Silver rules:
 - unchanged Bronze observations are ignored via dbt's built-in snapshot checks
 - rebuild `listing_identity` (`first_seen_at`, `last_seen_at`, `is_active`, `delisted_at`) via dbt table model from Bronze history + `listing_versions`
 
-### Gold Layer
+### Intermediate & Gold Layers
 
-#### `gold_h3_daily_metrics` (Planned)
-- date
-- H3 resolution (`res8`, `res9`) and cell id
-- listing counts
-- median/p25/p75 price metrics, plus rolling 30/90-day medians
-- split dimensions (`rent/sale`, `property_type`, `seller_segment`)
+#### `silver.int_listing_daily_state`
+Daily residential state table reconstructed across contiguous SCD Type 2 version spans (`property_type IN ('flat', 'house')`), enriched with H3 `res8`/`res9` cell IDs, `rent_total_monthly`, `days_on_market`, and daily `price_changed_flag`. Applies Gold-only exclusions (`room`, commercial/non-residential listings, TBS/life-estate/fractional-share caveats, out-of-corridor points, and residential size/price bounds) while leaving Bronze/Silver raw.
 
-#### `gold_area_trends` (Planned)
-- date (daily and weekly grain)
-- city, municipality, district
-- count, median price, median price/m², rolling medians
-- `mode`, `property_type`
+#### `gold.gold_h3_daily_metrics`
+- grain: `(snapshot_date, h3_resolution, h3_cell, mode, property_type)` (`h3_resolution IN (8, 9)`)
+- active/new/price-changed counts, `private_share_pct`, `professional_share_pct`, `median_days_on_market`
+- median/p25/p75 `price_total` and `price_per_sqm`, `median_rent_total_monthly`, `median_rent_total_per_sqm`
+- rolling 30/90-day medians + precomputed H3 `center_lat`, `center_lon`, and `polygon_lonlat_json`
+
+#### `gold.gold_area_trends`
+- grain: `(period_grain, period_date, city, district, mode, property_type)` (`daily` and `weekly`)
+- inventory, `new_listings`, `delisted_listings`, `price_changed_listings`, `private_listings`, `professional_listings`, median/p25/p75 prices, rolling 30/90-day medians
+
+#### `gold.krakow_buy_vs_rent_h3` & `gold.krakow_buy_vs_rent_district`
+- compares buy vs rent economics per `(h3_resolution, h3_cell, property_type)` and `(city, district, property_type)`
+- publishes both base rent (`rent_median_base_per_sqm`) and total monthly rent (`rent_median_total_monthly` = base + `COALESCE(rent_additional, 0)`), `sale_median_per_sqm`, `gross_rental_yield_pct`, `price_to_rent_years`, `total_rent_to_sale_ratio_pct`, `buy_vs_rent_signal`, 50m² size-normalized cost comparisons, active sample reliability tiers (`has_min_sample_3`, `has_reliable_sample_5`), and trailing-30d distinct-listing benchmarks (`r30d_*`)
+- includes `polygon_lonlat_json` and `geojson_geometry` on `krakow_buy_vs_rent_h3` for Preset deck.gl maps
+
+#### `gold.listing_value_opportunities`
+- active clean Kraków-corridor listings benchmarked against local H3 `res8` (or district fallback) medians
+- includes `price_vs_benchmark_pct`, `estimated_listing_gross_yield_pct` (for `sale` listings vs local H3 rent median), `days_on_market`, `price_changes_count`, and clickable `source_url`
 
 ## Modeling Notes
 - Bronze is the raw historical source of truth
 - Silver is the curated listing-history source of truth
-- Gold is read-optimized and should be rebuildable from Silver
+- Gold is read-optimized and rebuildable from Silver + Python H3 lookup tables
 - store compact normalized payload JSON in Bronze, not full HTML page dumps
 - `seller_segment` should be `private`, `professional`, or `unknown`
 - `seller_segment` null counts are not a quality signal (`COALESCE(..., 'unknown')`);
   report the distribution instead
 - rent economics: expose `rent_total_monthly = price_total + COALESCE(rent_additional, 0)`
-- Validity bounds: 4 singular `severity='warn'` dbt tests in `transform/tests/` monitor `listing_current` for `price_total` (`100–10M`), `area_sqm` (`5–1000`), `rooms` (`1–20`), and coordinates inside the Kraków bbox (`49.5–50.5`, `19.3–20.6`, never `(0,0)`), where coordinates are already filtered per pair in Silver staging; Gold-layer exclusion filtering remains planned
+- Validity bounds: 4 singular `severity='warn'` dbt tests monitor `silver.listing_current`, while `silver.int_listing_daily_state` enforces residential, corridor, commercial/TBS, and numeric outlier exclusion strictly for Gold models
 - unnormalized raw keys (like Polish `powierzchnia` or `liczba pokoi`) remain in `raw_json`
   until they are formally extracted into Silver

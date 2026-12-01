@@ -145,7 +145,7 @@ Post-merge `master` (`silver-sync` + local `make enrich-local` + live `eda_mothe
 ### Validity
 - [x] Price, area, room, and coordinate bounds as `severity: warn` dbt tests
   (4 singular tests in `transform/tests/`).
-- [ ] Filter in Gold, not Bronze.
+- [x] Filter in Gold, not Bronze (`silver.int_listing_daily_state` applies residential, corridor, TBS/commercial, and outlier bounds strictly downstream of Silver).
 - [x] Reject coords outside the Kraków bbox (`49.5–50.5`, `19.3–20.6`) and `(0,0)`.
 - [x] Soften `listing_current.price_total` from error to warn, or filter null-price rows.
 
@@ -155,14 +155,13 @@ Post-merge `master` (`silver-sync` + local `make enrich-local` + live `eda_mothe
 
 ## P1 — Gold / Analytics
 
-- [ ] Compute `h3_cell_res8` / `h3_cell_res9` in Python at ingest; store on the row.
-- [ ] `intermediate/int_listing_daily_state`: date spine × listings, as-of join on version
-  windows.
-- [ ] `gold/gold_h3_daily_metrics`: date, resolution, cell, mode, property_type,
-  seller_segment → count, median price, median price/m², p25/p75.
-- [ ] `gold/gold_area_trends`: district/city daily and weekly series.
-- [ ] Publish rolling 30/90-day medians; daily per-cell samples are too sparse.
-- [ ] Add `rent_total_monthly = price_total + COALESCE(rent_additional, 0)`.
+- [x] Compute `h3_cell_res8` / `h3_cell_res9` and hex polygon geometries in Python (`domus_dweller.geo.h3_index` / `make h3-sync`) into `bronze.coord_h3_index` & `bronze.h3_cell_geometry` before `dbt build`.
+- [x] `intermediate/int_listing_daily_state`: date spine × listings, contiguous SCD2 version intervals joined to H3 cells with residential/commercial/TBS/outlier filtering.
+- [x] `gold/gold_h3_daily_metrics`: date, `h3_resolution`, `h3_cell`, `mode`, `property_type` → counts, median/p25/p75 price & price/m², rolling 30/90-day medians, and `private_share_pct`/`professional_share_pct`.
+- [x] `gold/gold_area_trends`: district/city daily and weekly series (active, new, delisted, price_changed, rolling 30/90-day medians).
+- [x] Publish rolling 30/90-day medians; daily per-cell samples are too sparse.
+- [x] Add `rent_total_monthly = price_total + COALESCE(rent_additional, 0)`.
+- [x] Publish Preset-ready Kraków Buy-vs-Rent models (`gold.krakow_buy_vs_rent_h3`, `gold.krakow_buy_vs_rent_district`, `gold.listing_value_opportunities`) + [Preset Starter setup guide](preset-setup.md).
 - [ ] `bronze.ingest_runs` per mode: seeds, pages, rows parsed/inserted, duration,
   errors, detail coverage.
 - [x] GHA job summary with counts and null rates for price/area/district/coords (`$GITHUB_STEP_SUMMARY` now includes `Parsed Coverage & City Scope` and `Silver Coverage & Freshness`).
@@ -208,5 +207,5 @@ Post-merge `master` (`silver-sync` + local `make enrich-local` + live `eda_mothe
 - [x] Zero duplicate `(source, source_listing_id, snapshot_date)` rows.
 - [x] A simulated half day produces no delistings.
 - [x] Per-seed outcomes recorded; sale cap-hit visible.
-- [ ] Gold H3 and area trends built on rolling medians.
+- [x] Gold H3 and area trends built on rolling medians.
 - [x] Docs consistent with the actual pipeline.

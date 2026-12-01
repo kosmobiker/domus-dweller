@@ -6,3 +6,5 @@ sources:
       - name: rent_bronze
       - name: sale_bronze
       - name: listing_details
+      - name: coord_h3_index
+      - name: h3_cell_geometry

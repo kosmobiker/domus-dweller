@@ -1,0 +1,118 @@
+version: 2
+
+models:
+  - name: int_listing_daily_state
+    description: "Clean residential daily listing state reconstructed from Silver SCD2 history (excludes room/commercial/outliers)."
+    columns:
+      - name: snapshot_date
+        tests: [not_null]
+      - name: source_listing_id
+        tests: [not_null]
+      - name: mode
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['rent', 'sale']
+      - name: property_type
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['flat', 'house']
+
+  - name: gold_h3_daily_metrics
+    description: "Daily and rolling 30/90-day H3 metrics (res8 and res9) by mode and residential property type."
+    columns:
+      - name: snapshot_date
+        tests: [not_null]
+      - name: h3_resolution
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [8, 9]
+      - name: h3_cell
+        tests: [not_null]
+      - name: mode
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['rent', 'sale']
+      - name: property_type
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['flat', 'house']
+
+  - name: gold_area_trends
+    description: "Daily and weekly city/district residential market trends with turnover and rolling medians."
+    columns:
+      - name: period_grain
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['daily', 'weekly']
+      - name: period_date
+        tests: [not_null]
+      - name: city
+        tests: [not_null]
+      - name: district
+        tests: [not_null]
+
+  - name: krakow_buy_vs_rent_h3
+    description: "Primary Preset H3 map table comparing buying vs renting economics, gross yield, payback years, and GeoJSON hex boundaries."
+    columns:
+      - name: h3_resolution
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [8, 9]
+      - name: h3_cell
+        tests: [not_null]
+      - name: property_type
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['flat', 'house']
+      - name: polygon_lonlat_json
+        tests: [not_null]
+
+  - name: krakow_buy_vs_rent_district
+    description: "District-level buy-vs-rent comparison table for Krakow dzielnice and nearby metro hubs."
+    columns:
+      - name: city
+        tests: [not_null]
+      - name: district
+        tests: [not_null]
+      - name: property_type
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['flat', 'house']
+
+  - name: listing_value_opportunities
+    description: "Active clean Krakow-corridor listings benchmarked against local H3/district medians and implied gross rental yield."
+    columns:
+      - name: source
+        tests: [not_null]
+      - name: source_listing_id
+        tests: [not_null]
+      - name: mode
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['rent', 'sale']
+      - name: property_type
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['flat', 'house']
