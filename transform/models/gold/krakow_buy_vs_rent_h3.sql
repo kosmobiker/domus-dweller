@@ -60,7 +60,9 @@ active_hex_stats AS (
         ROUND(MEDIAN(area_sqm) FILTER (WHERE mode = 'sale'), 1) AS sale_median_area_sqm,
         ROUND(MEDIAN(days_on_market) FILTER (WHERE mode = 'sale'), 1) AS sale_median_dom_days,
         ROUND(
-            100.0 * COUNT(*) FILTER (WHERE mode = 'sale' AND market_type = 'primary')
+            100.0 * COUNT(*) FILTER (
+                WHERE mode = 'sale' AND LOWER(TRIM(market_type)) IN ('pierwotny', 'primary')
+            )
             / NULLIF(COUNT(*) FILTER (WHERE mode = 'sale' AND market_type IS NOT NULL), 0),
             1
         ) AS sale_primary_market_share_pct
@@ -169,7 +171,9 @@ with_benchmarks AS (
     SELECT
         c.*,
         ROUND(
-            MEDIAN(c.gross_rental_yield_pct) FILTER (WHERE c.has_reliable_sample_5)
+            MEDIAN(c.gross_rental_yield_pct) FILTER (
+                WHERE c.has_reliable_sample_5 AND c.is_krakow_city
+            )
             OVER (PARTITION BY c.h3_resolution, c.property_type),
             2
         ) AS krakow_benchmark_yield_pct
@@ -179,7 +183,7 @@ SELECT
     wb.*,
     ROUND(wb.gross_rental_yield_pct - wb.krakow_benchmark_yield_pct, 2) AS yield_vs_benchmark_pp,
     CASE
-        WHEN NOT wb.has_min_sample_3 THEN NULL
+        WHEN NOT wb.has_min_sample_3 OR wb.gross_rental_yield_pct IS NULL THEN NULL
         WHEN wb.gross_rental_yield_pct >= 6.0 THEN 'Buy favors (Yield >= 6.0%)'
         WHEN wb.gross_rental_yield_pct >= 5.0 THEN 'Balanced (5.0% - 6.0%)'
         ELSE 'Rent favors (Yield < 5.0%)'

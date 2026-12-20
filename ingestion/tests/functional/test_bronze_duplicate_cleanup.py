@@ -709,10 +709,14 @@ def test_cleanup_malformed_raw_json_and_connection_routing(
         con.close()
 
     # MotherDuck connection string construction + auth error diagnostics
-    connect_calls: list[str] = []
+    connect_calls: list[tuple[str, dict[str, str] | None]] = []
 
-    def _failing_md_connect(target: str) -> duckdb.DuckDBPyConnection:
-        connect_calls.append(target)
+    def _failing_md_connect(
+        target: str,
+        *,
+        config: dict[str, str] | None = None,
+    ) -> duckdb.DuckDBPyConnection:
+        connect_calls.append((target, config))
         raise RuntimeError("PERMISSION_DENIED, RPC 'CREATE_SLT'")
 
     with monkeypatch.context() as ctx:
@@ -724,7 +728,9 @@ def test_cleanup_malformed_raw_json_and_connection_routing(
         with pytest.raises(RuntimeError, match="PERMISSION_DENIED"):
             cleanup_bronze_duplicates(database="nonexistent_prod_db")
 
-    assert connect_calls == ["md:nonexistent_prod_db?token=md-secret-token"]
+    assert connect_calls == [
+        ("md:nonexistent_prod_db", {"motherduck_token": "md-secret-token"})
+    ]
     assert "MotherDuck authentication failed" in capsys.readouterr().err
 
     with pytest.raises(ValueError, match="rent.*sale"):

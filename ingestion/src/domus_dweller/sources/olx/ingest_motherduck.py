@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any
 
 import httpx
@@ -163,7 +163,9 @@ def run_olx_mode_to_motherduck(
 
 def main() -> None:
     args = _build_args()
-    snapshot_date = date.fromisoformat(args.snapshot_date) if args.snapshot_date else date.today()
+    snapshot_date = (
+        date.fromisoformat(args.snapshot_date) if args.snapshot_date else datetime.now(UTC).date()
+    )
 
     modes = ["rent", "sale"] if args.mode == "both" else [args.mode]
     total_inserted = 0

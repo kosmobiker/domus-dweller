@@ -14,6 +14,13 @@ WITH spine_bounds AS (
         CAST(MAX(last_seen_at) AS DATE) AS max_active_date
     FROM {{ ref('listing_identity') }}
 ),
+mode_bounds AS (
+    SELECT
+        mode,
+        CAST(MAX(last_seen_at) AS DATE) AS mode_max_active_date
+    FROM {{ ref('listing_identity') }}
+    GROUP BY mode
+),
 date_spine AS (
     SELECT CAST(r.dt AS DATE) AS snapshot_date
     FROM spine_bounds s
@@ -100,7 +107,7 @@ version_spans AS (
                     ORDER BY nv.eff_from_date ASC, nv.dbt_valid_from ASC
                 ) - INTERVAL '1 day',
                 CASE
-                    WHEN i.is_active THEN s.max_active_date
+                    WHEN i.is_active THEN mb.mode_max_active_date
                     ELSE CAST(i.last_seen_at AS DATE)
                 END
             ) AS DATE
@@ -109,7 +116,7 @@ version_spans AS (
         i.last_seen_at,
         i.is_active,
         i.delisted_at,
-        s.max_active_date,
+        mb.mode_max_active_date AS max_active_date,
         u.source_url,
         h3.h3_cell_res8,
         h3.h3_cell_res9
@@ -118,7 +125,8 @@ version_spans AS (
       ON nv.source = i.source
      AND nv.source_listing_id = i.source_listing_id
      AND nv.mode = i.mode
-    CROSS JOIN spine_bounds s
+    JOIN mode_bounds mb
+      ON nv.mode = mb.mode
     LEFT JOIN latest_urls u
       ON nv.source = u.source
      AND nv.source_listing_id = u.source_listing_id
@@ -139,7 +147,10 @@ version_spans AS (
       )
       AND NOT (
           COALESCE(nv.area_sqm, 0) < 20
-          AND REGEXP_MATCHES(LOWER(COALESCE(nv.title, '')), '(gara[zż] do wynaj|miejsce postojowe)')
+          AND REGEXP_MATCHES(
+              LOWER(COALESCE(nv.title, '')),
+              '(gara[zż] (do wynaj|na wynaj)|miejsc[ae] (parkingow|postojow))'
+          )
       )
       -- Krakow corridor geo guard (drops Opole/Kędzierzyn/Wodzisław spillover while keeping Krakow + 30km ring)
       AND (

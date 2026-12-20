@@ -62,7 +62,7 @@ Post-merge `master` (`silver-sync` + local `make enrich-local` + live `eda_mothe
 - Silver policy: SCD Type 2 with dbt `check_cols` across 13 fields (`property_type`, `price_total`, `rent_additional`, `area_sqm`, `rooms`, `floor`, `district`, `city`, `latitude`, `longitude`, `building_type`, `market_type`, `seller_segment`) + `≥60%` trailing 7-day median healthy-snapshot gate.
 - Warehouse: MotherDuck (DuckDB).
 - Scheduler: GitHub Actions (`parse` job + `sink` job + `silver` job, `UV_NO_DEV=1` / `uv sync --no-dev`).
-- Detail enrichment: `bronze.listing_details` + `make enrich-local --from-db --only-new --stale-days 14` implemented in current branch; GHA `daily-olx-enrich` remains best-effort (`continue-on-error: true`) and prod `my_db` still has 0 rows until local enrichment runs.
+- Detail enrichment: `bronze.listing_details` + `make enrich-local --from-db --only-new --stale-days 14` active in prod (`my_db` had `8,247` rent `ok` + `5,777` sale `ok` rows on `2026-12-20`); GHA `daily-olx-enrich` remains best-effort (`continue-on-error: true`).
 
 ## Completed Milestones
 

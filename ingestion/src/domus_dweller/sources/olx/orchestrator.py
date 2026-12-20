@@ -15,6 +15,7 @@ from curl_cffi import requests as curl_requests
 
 from domus_dweller.jsonio import write_json_atomic
 from domus_dweller.merge_pages import _merge_unique
+from domus_dweller.sources.olx.enrich import RateLimiter
 from domus_dweller.sources.olx.parser import (
     SearchPageMetadata,
     parse_search_metadata,
@@ -23,6 +24,7 @@ from domus_dweller.sources.olx.parser import (
 
 DEFAULT_CITIES = ["krakow"]
 DEFAULT_DIST_KM = 30
+PERMANENT_HTTP_STATUSES = frozenset({403, 404, 410})
 
 DEFAULT_RENT_PROPERTIES = ["mieszkania", "domy", "pokoje"]
 DEFAULT_SALE_PROPERTIES = ["mieszkania", "domy"]
@@ -207,6 +209,16 @@ def fetch_page(
                 f"on attempt {attempt}/{max_retries}"
             )
             last_error = RuntimeError(msg)
+            if response.status_code in PERMANENT_HTTP_STATUSES:
+                raise last_error
+        except RuntimeError as exc:
+            if last_error is not None and any(
+                f"HTTP {code} " in str(last_error) for code in PERMANENT_HTTP_STATUSES
+            ):
+                raise
+            last_error = RuntimeError(
+                f"Network error fetching {url} on attempt {attempt}/{max_retries}: {exc}"
+            )
         except Exception as exc:  # noqa: BLE001
             last_error = RuntimeError(
                 f"Network error fetching {url} on attempt {attempt}/{max_retries}: {exc}"
@@ -299,6 +311,7 @@ def _crawl_seed(
     raw_dir: Path,
     parsed_dir: Path,
     session: curl_requests.Session | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> tuple[int, int, list[Path], SeedOutcome]:
     """Crawl a single seed sequentially up to max_pages.
 
@@ -327,6 +340,8 @@ def _crawl_seed(
 
         print(f"[OLX {seed.mode}] Fetch {seed.seed_name} page {page}/{max_pages}")
         try:
+            if rate_limiter is not None:
+                rate_limiter.acquire()
             html = fetch_page(url, session=session)
             raw_path.parent.mkdir(parents=True, exist_ok=True)
             raw_path.write_text(html, encoding="utf-8")
@@ -439,11 +454,13 @@ def _crawl_seeds(
     workers: int,
     raw_dir: Path,
     parsed_dir: Path,
+    pause_ms: int = 0,
 ) -> tuple[int, list[Path], list[SeedOutcome]]:
     """Crawl a batch of seeds sequentially or concurrently, preserving seed order."""
     total_pages_fetched = 0
     written_paths: list[Path] = []
     ordered_outcomes: list[SeedOutcome | None] = [None] * len(seeds)
+    rate_limiter = RateLimiter(pause_ms / 1000) if pause_ms > 0 else None
 
     if workers <= 1:
         with curl_requests.Session(impersonate="chrome120") as session:
@@ -454,6 +471,7 @@ def _crawl_seeds(
                     raw_dir=raw_dir,
                     parsed_dir=parsed_dir,
                     session=session,
+                    rate_limiter=rate_limiter,
                 )
                 total_pages_fetched += pages
                 written_paths.extend(paths)
@@ -468,6 +486,7 @@ def _crawl_seeds(
                     raw_dir=raw_dir,
                     parsed_dir=parsed_dir,
                     session=session,
+                    rate_limiter=rate_limiter,
                 )
                 return pages, paths, outcome
 
@@ -508,6 +527,7 @@ def run_crawl(
     dist_km: int | None = None,
     max_pages: int = 30,
     workers: int = 4,
+    pause_ms: int = 150,
     raw_dir: Path,
     parsed_dir: Path,
     snapshot_date: str,
@@ -537,6 +557,7 @@ def run_crawl(
         workers=workers,
         raw_dir=raw_dir,
         parsed_dir=parsed_dir,
+        pause_ms=pause_ms,
     )
 
     should_slice = slice_on_cap if slice_on_cap is not None else max_pages >= 20
@@ -565,6 +586,7 @@ def run_crawl(
                 workers=workers,
                 raw_dir=raw_dir,
                 parsed_dir=parsed_dir,
+                pause_ms=pause_ms,
             )
             total_pages_fetched += slice_pages
             written_paths.extend(slice_paths)
@@ -634,6 +656,12 @@ def _parse_args() -> argparse.Namespace:
         help="Concurrent seed workers (default: 4).",
     )
     parser.add_argument(
+        "--pause-ms",
+        type=int,
+        default=150,
+        help="Global minimum interval between search requests in ms across workers (default: 150).",
+    )
+    parser.add_argument(
         "--cities",
         default=None,
         help=(
@@ -696,6 +724,7 @@ def main() -> None:
             dist_km=dist_km,
             max_pages=args.pages,
             workers=args.workers,
+            pause_ms=args.pause_ms,
             raw_dir=raw_dir,
             parsed_dir=parsed_dir,
             snapshot_date=snapshot_date,
@@ -724,6 +753,16 @@ def main() -> None:
         for s in summaries
         if s.seed_outcomes and all(o.outcome == "fetch_error" for o in s.seed_outcomes)
     ]
+    partial_failed = [
+        (s.mode, sum(1 for o in s.seed_outcomes if o.outcome == "fetch_error"), s.seeds_processed)
+        for s in summaries
+        if s.mode not in failed_modes and any(o.outcome == "fetch_error" for o in s.seed_outcomes)
+    ]
+    for mode_name, err_cnt, total_cnt in partial_failed:
+        print(
+            f"[WARN] Partial fetch_error in mode {mode_name}: {err_cnt}/{total_cnt} seeds failed",
+            file=sys.stderr,
+        )
     if failed_modes:
         modes_str = ", ".join(failed_modes)
         print(

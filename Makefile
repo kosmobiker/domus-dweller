@@ -1,19 +1,13 @@
 .PHONY: lint test data verify daily-olx-rent daily-olx-sale daily-olx daily-olx-parse daily-olx-enrich daily-olx-sink-motherduck motherduck-bootstrap h3-sync silver-sync enrich-local
 
 COV_MIN := 90
-UA := Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36
-OLX_BASE_URL := https://www.olx.pl/nieruchomosci
-FETCH_FLAGS := --fail --silent --show-error --location --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 45
 MD_DATABASE ?= my_db
 # Approximate 30 km coverage around Krakow (Option 1A), configurable per run:
 # make daily-olx DIST_KM=0 CITIES="krakow wieliczka skawina"
 CITIES ?= krakow
 DIST_KM ?= 30
-# "All non-commercial housing types" in OLX categories for v1:
-PROPERTY_TYPES_RENT ?= mieszkania domy pokoje
-PROPERTY_TYPES_SALE ?= mieszkania domy
 PAGES ?= 30
-DATE ?= $(shell date +%F)
+DATE ?= $(shell date -u +%F)
 lint:
 	uv run ruff check .
 
@@ -78,7 +72,7 @@ h3-sync:
 	uv run python -m domus_dweller.geo.h3_index --database "$(MD_DATABASE)"
 
 silver-sync: h3-sync
-	cd transform && uv run dbt deps && uv run dbt build --target prod
+	cd transform && uv run dbt build --target prod
 
 enrich-local:
 	uv run python -m domus_dweller.sources.olx.enrich \

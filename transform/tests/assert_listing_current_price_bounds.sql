@@ -7,4 +7,4 @@ SELECT
     price_total
 FROM {{ ref('listing_current') }}
 WHERE price_total IS NOT NULL
-  AND (price_total < 100 OR price_total > 10000000)
+  AND (price_total < 100 OR price_total > 12000000)

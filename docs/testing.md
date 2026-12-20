@@ -52,29 +52,36 @@ Preferred order:
 
 ## Test Files
 
-All 14 functional test modules live in `ingestion/tests/functional/`:
+All 16 functional test modules live in `ingestion/tests/functional/`:
 
 - `test_olx_parser_contract.py` – parser extraction contract against frozen HTML fixture
 - `test_olx_parser_quality.py` – parser field quality, seller classification, and coverage edge cases
-- `test_olx_detail_enrichment.py` – detail page parsing, `bronze.listing_details` batch persistence (`50` + `finally`), `--from-db`, `--only-new` (`ok` skip / `--stale-days` TTL / 403 retry), HTTP 403/410 handling, `raise_on_db_error`, and worker rate limiting
+- `test_olx_detail_enrichment.py` – detail page parsing, `bronze.listing_details` batch persistence (`50` + `finally`), `--from-db`, `--only-new` (`ok`/`404`/`410` skip / `--stale-days` TTL / `403` & transient `429`/`5xx` retry), `raise_on_db_error`, and worker rate limiting
 - `test_olx_end_to_end_pipeline.py` – full parse-to-MotherDuck pipeline integration and rollback handling
-- `test_olx_orchestrator.py` – parallel seed orchestration, `property_type` stamping, pagination wrap detection, `SeedOutcome` / `saturation_ratio`, Kraków sale price-band slicing, UTC `--date`, and all-error exit
+- `test_olx_orchestrator.py` – parallel seed orchestration, `property_type` stamping, pagination wrap detection, `SeedOutcome` / `saturation_ratio`, Kraków sale/rent price-band slicing, UTC `--date`, rate limiting, and all-error exit
 - `test_olx_fetcher.py` – TLS-impersonated `curl_cffi` search fetcher and CLI
 - `test_olx_ingest_motherduck.py` – direct ingestion mode (`httpx` + `property_type` stamping)
 - `test_motherduck_sink_integration.py` – transactional per-day delete-before-insert idempotency, multi-day isolation, and rollback tests
 - `test_bronze_duplicate_cleanup.py` – historical Bronze duplicate cleanup (`cleanup_duplicates.py`, 6 tests)
-- `test_motherduck_bootstrap.py` – Bronze schema and table creation (`rent_bronze`, `sale_bronze`, `listing_details`)
+- `test_motherduck_bootstrap.py` – Bronze schema and table creation (`rent_bronze`, `sale_bronze`, `listing_details`, `coord_h3_index`, `h3_cell_geometry`)
 - `test_olx_files_to_motherduck_cli.py` – file-based sink CLI and artifact discovery
-- `test_merge_pages_cli.py` – page merge CLI
+- `test_merge_pages_cli.py` – richness-aware page merge CLI
 - `test_parse_cli.py` – parse CLI entry point
+- `test_h3_index.py` – Python H3 res 8/9 indexing, GeoJSON polygons, and idempotent Bronze sync
 - `test_dbt_silver_layer.py` – dbt Silver SCD, `listing_details` join, post-snapshot detail rollover, `property_type` backfill, bbox filter, generic `'Kraków'` district non-leak, `≥60%` partial-day gate, and singular `severity='warn'` bounds tests
+- `test_dbt_gold_layer.py` – dbt Gold residential hygiene, H3 buy-vs-rent KPIs, district trends, delisting counts, Polish `market_type` shares, Kraków benchmark isolation, and value opportunities
 
 dbt singular SQL tests live in `transform/tests/`:
 
-- `assert_listing_current_price_bounds.sql`
-- `assert_listing_current_area_bounds.sql`
-- `assert_listing_current_rooms_bounds.sql`
-- `assert_listing_current_coords_bounds.sql`
+- `assert_listing_current_price_bounds.sql` (`severity: warn`)
+- `assert_listing_current_area_bounds.sql` (`severity: warn`)
+- `assert_listing_current_rooms_bounds.sql` (`severity: warn`)
+- `assert_listing_current_coords_bounds.sql` (`severity: warn`)
+- `assert_listing_current_unique_key.sql`
+- `assert_listing_identity_unique_key.sql`
+- `assert_listing_current_active_identity.sql`
+- `assert_gold_excludes_rooms.sql`
+- `assert_krakow_buy_vs_rent_unique_keys.sql`
 
 Fixtures: `ingestion/tests/fixtures/olx/search_results.html`
 

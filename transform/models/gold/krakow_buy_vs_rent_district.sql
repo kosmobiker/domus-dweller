@@ -8,7 +8,7 @@ WITH latest_date AS (
 active_district_stats AS (
     SELECT
         city,
-        district,
+        COALESCE(district, city) AS district,
         property_type,
         MAX(snapshot_date) AS snapshot_date,
         (city = 'Kraków') AS is_krakow_city,
@@ -32,7 +32,9 @@ active_district_stats AS (
         ROUND(MEDIAN(area_sqm) FILTER (WHERE mode = 'sale'), 1) AS sale_median_area_sqm,
         ROUND(MEDIAN(days_on_market) FILTER (WHERE mode = 'sale'), 1) AS sale_median_dom_days,
         ROUND(
-            100.0 * COUNT(*) FILTER (WHERE mode = 'sale' AND market_type = 'primary')
+            100.0 * COUNT(*) FILTER (
+                WHERE mode = 'sale' AND LOWER(TRIM(market_type)) IN ('pierwotny', 'primary')
+            )
             / NULLIF(COUNT(*) FILTER (WHERE mode = 'sale' AND market_type IS NOT NULL), 0),
             1
         ) AS sale_primary_market_share_pct,
@@ -44,13 +46,12 @@ active_district_stats AS (
     FROM {{ ref('int_listing_daily_state') }}
     WHERE is_latest_snapshot
       AND city IS NOT NULL
-      AND COALESCE(district, city) IS NOT NULL
-    GROUP BY city, district, property_type
+    GROUP BY city, COALESCE(district, city), property_type
 ),
 activity_30d AS (
     SELECT
         city,
-        district,
+        COALESCE(district, city) AS district,
         property_type,
         COUNT(*) FILTER (WHERE is_first_seen_day) AS new_listings_30d,
         COUNT(*) FILTER (WHERE price_changed_flag) AS price_changed_30d
@@ -58,12 +59,11 @@ activity_30d AS (
     CROSS JOIN latest_date ld
     WHERE s.snapshot_date BETWEEN CAST(ld.max_date - INTERVAL '29 days' AS DATE) AND ld.max_date
       AND s.city IS NOT NULL
-      AND s.district IS NOT NULL
-    GROUP BY city, district, property_type
+    GROUP BY city, COALESCE(district, city), property_type
 )
 SELECT
     d.city,
-    COALESCE(d.district, d.city) AS district,
+    d.district,
     d.property_type,
     d.snapshot_date,
     d.is_krakow_city,
@@ -109,6 +109,7 @@ SELECT
     END AS total_rent_to_sale_ratio_pct,
     CASE
         WHEN NOT (d.rent_listing_count >= 3 AND d.sale_listing_count >= 3) THEN NULL
+        WHEN NULLIF(d.sale_median_per_sqm, 0) IS NULL OR d.rent_median_base_per_sqm IS NULL THEN NULL
         WHEN ROUND(100.0 * (d.rent_median_base_per_sqm * 12.0) / NULLIF(d.sale_median_per_sqm, 0), 2) >= 6.0
         THEN 'Buy favors (Yield >= 6.0%)'
         WHEN ROUND(100.0 * (d.rent_median_base_per_sqm * 12.0) / NULLIF(d.sale_median_per_sqm, 0), 2) >= 5.0
@@ -120,4 +121,3 @@ LEFT JOIN activity_30d a
   ON a.city = d.city
  AND a.district = d.district
  AND a.property_type = d.property_type
-WHERE d.district IS NOT NULL

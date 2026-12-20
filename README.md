@@ -16,12 +16,12 @@ The goal is to collect flat and house listings over time, normalize them into a 
 
 - ~~Phase 1~~: OLX-only ingestion (rent + sale) from search pages. **Done.** Bronze append-only tables in MotherDuck.
 - ~~Phase 2~~: Silver transformations (cleaning, dedup, SCD). **Done.** Identity, versions, and current-state models via dbt.
-- **Phase 3 (Blocked on prod coverage)**: Gold aggregates + notebook analytics. Detail-page enrichment (`bronze.listing_details`, `--from-db` + `--stale-days 14` in `make enrich-local`), `property_type` stamping/backfill, transactional Bronze idempotency, historical 5-day Bronze duplicate cleanup (executed on `my_db` 2026-11-29), per-seed saturation + Kraków sale price-band slicing, `≥60%` partial-day snapshot gate, and `severity='warn'` dbt bounds tests are implemented in the current branch; live `my_db` still awaits branch deployment, first post-deploy `silver-sync`, and a `make enrich-local` backfill (`bronze.listing_details` has 0 rows; pre-deploy 2026-11-28 `listing_current` coverage was rent coords 37.7% / district 49.5% / `rent_additional` 1.6% / `building_type` 3.2%, sale coords 21.4% / district 24.8%). See [docs/agent-todos.md](/home/user/domus-dweller/docs/agent-todos.md).
+- **Phase 3 (Active — Gold live, hygiene fixes in progress)**: Gold aggregates (`gold.gold_h3_daily_metrics`, `gold.gold_area_trends`, `gold.krakow_buy_vs_rent_h3`, `gold.krakow_buy_vs_rent_district`, `gold.listing_value_opportunities`) and Python H3 indexing (`bronze.coord_h3_index`, `bronze.h3_cell_geometry`) are live on `my_db`, with detail-page enrichment (`bronze.listing_details`), `property_type` stamping/backfill, transactional Bronze idempotency, historical 5-day Bronze duplicate cleanup, per-seed saturation + price-band slicing, `≥60%` partial-day snapshot gate, and dbt bounds/integrity tests. See [docs/agent-todos.md](docs/agent-todos.md).
 - Phase 4+: source expansion, web app.
 
 Baseline measured 2026-11-22: 792,525 Bronze rows, 40,499 listings, 5,100 active,
 233 days of history.
-Live check 2026-11-29 (`my_db`, post-cleanup + `2026-11-29` crawl, pre-branch Silver): 811,919 Bronze rows (407,916 rent + 404,003 sale; 0 duplicate days remaining after `cleanup_duplicates`), 131,198 Silver versions (123,811 distinct `dbt_scd_id`s), `bronze.listing_details` exists with 0 rows; pre-deploy 2026-11-28 active Silver counts were 4,357 (3,351 rent + 1,006 sale).
+Live check 2026-12-20 (`my_db`): 965,405 Bronze rows (495,864 rent + 469,541 sale; 0 duplicate days remaining), 153,859 Silver versions (146,472 distinct `dbt_scd_id`s; 7,387 excess legacy pre-2026-09-19 rows), 7,797 active Silver listings (100% coordinate coverage across segments), `bronze.listing_details` has 8,247 rent `ok` + 5,777 sale `ok` rows.
 
 ## Data Layers
 
@@ -45,19 +45,19 @@ Live check 2026-11-29 (`my_db`, post-cleanup + `2026-11-29` crawl, pre-branch Si
 
 ## Repo Docs
 
-- [AGENTS.md](/home/user/domus-dweller/AGENTS.md)
-
-- [docs/agent-todos.md](/home/user/domus-dweller/docs/agent-todos.md)
-- [docs/architecture.md](/home/user/domus-dweller/docs/architecture.md)
-- [docs/collection-policy.md](/home/user/domus-dweller/docs/collection-policy.md)
-- [docs/decisions.md](/home/user/domus-dweller/docs/decisions.md)
-- [docs/data-sources.md](/home/user/domus-dweller/docs/data-sources.md)
-- [docs/motherduck-ingestion.md](/home/user/domus-dweller/docs/motherduck-ingestion.md)
-- [docs/phase-1-ingestion.md](/home/user/domus-dweller/docs/phase-1-ingestion.md)
-- [docs/roadmap.md](/home/user/domus-dweller/docs/roadmap.md)
-- [docs/schema-v1.md](/home/user/domus-dweller/docs/schema-v1.md)
-- [docs/testing.md](/home/user/domus-dweller/docs/testing.md)
-- [docs/open-questions.md](/home/user/domus-dweller/docs/open-questions.md)
+- [AGENTS.md](AGENTS.md)
+- [docs/agent-todos.md](docs/agent-todos.md)
+- [docs/architecture.md](docs/architecture.md)
+- [docs/collection-policy.md](docs/collection-policy.md)
+- [docs/decisions.md](docs/decisions.md)
+- [docs/data-sources.md](docs/data-sources.md)
+- [docs/motherduck-ingestion.md](docs/motherduck-ingestion.md)
+- [docs/phase-1-ingestion.md](docs/phase-1-ingestion.md)
+- [docs/preset-setup.md](docs/preset-setup.md)
+- [docs/roadmap.md](docs/roadmap.md)
+- [docs/schema-v1.md](docs/schema-v1.md)
+- [docs/testing.md](docs/testing.md)
+- [docs/open-questions.md](docs/open-questions.md)
 
 ## Repo Shape
 
@@ -65,17 +65,22 @@ Live check 2026-11-29 (`my_db`, post-cleanup + `2026-11-29` crawl, pre-branch Si
 ingestion/                    Python scraping and normalization pipeline
   src/domus_dweller/          main package
     sources/olx/              OLX orchestrator, parser, enrichment, direct ingest
+    geo/                      H3 res 8/9 lookup & polygon geometry sync (h3_index.py)
     sinks/                    MotherDuck sink, bootstrap, duplicate cleanup, file loader
+    db.py                     shared DuckDB / MotherDuck connection helper
+    jsonio.py                 atomic JSON writer
     parse.py                  CLI entry point for parsing
-    merge_pages.py            merges per-page JSONs into combined file
+    merge_pages.py            merges per-page JSONs into combined file (richness-aware)
   tests/
-    functional/               14 functional test modules
+    functional/               16 functional test modules
     fixtures/olx/             frozen HTML fixtures
 transform/                    dbt-core project
   models/staging/             stg_bronze_listings (JSON unpacking + detail join + health gate)
+  models/intermediate/        int_listing_daily_state (Gold hygiene + daily state spine)
   models/silver/              listing_identity, listing_current
+  models/gold/                gold_h3_daily_metrics, gold_area_trends, krakow_buy_vs_rent_*, listing_value_opportunities
   snapshots/                  listing_versions (SCD Type 2)
-  tests/                      4 singular listing_current bounds tests (severity: warn)
+  tests/                      9 singular SQL tests (4 warn bounds + 5 integrity/uniqueness)
 notebooks/                    Jupyter analysis (eda_motherduck_raw.ipynb)
 data/
   raw/                        fetched HTML pages (per date)
@@ -94,7 +99,7 @@ make lint           # ruff check
 make test           # pytest with 90% coverage minimum
 make data           # run dbt test against prod
 make verify         # lint + test (mirrors CI)
-make silver-sync    # dbt deps + dbt build against prod
+make silver-sync    # h3-sync + dbt build against prod
 make enrich-local   # local detail enrichment from MotherDuck active listings (--from-db, STALE_DAYS=14)
 ```
 

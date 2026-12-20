@@ -14,6 +14,7 @@ from typing import Any
 from curl_cffi import requests as curl_requests
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
+from domus_dweller.db import connect_duckdb
 from domus_dweller.jsonio import write_json_atomic
 from domus_dweller.sources.olx.parser import _is_olx_url, parse_detail_page
 
@@ -24,7 +25,9 @@ USER_AGENT = (
 
 # Detail pages that are blocked or gone will not become available by retrying.
 PERMANENT_HTTP_STATUSES = frozenset({403, 404, 410})
-SKIPPED_DETAIL_STATUSES = PERMANENT_HTTP_STATUSES
+GONE_HTTP_STATUSES = frozenset({404, 410})
+TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+SKIPPED_DETAIL_STATUSES = PERMANENT_HTTP_STATUSES | TRANSIENT_HTTP_STATUSES
 
 COMMON_DETAIL_PARAM_KEYS = {
     "powierzchnia",
@@ -220,23 +223,7 @@ def _fetch_html(url: str, client: Any, *, timeout_sec: float) -> str:
 
 def _connect_duckdb(*, database: str | Path = "my_db", token: str | None = None) -> Any:
     """Open a local DuckDB file or MotherDuck connection."""
-    import os
-
-    import duckdb
-    from dotenv import load_dotenv
-
-    load_dotenv()
-    token = token or os.getenv("MOTHERDUCK_TOKEN")
-    database_str = str(database)
-    is_local_file = (
-        not token
-        or token.lower() == "local"
-        or database_str.endswith((".duckdb", ".db"))
-        or Path(database_str).exists()
-    )
-    if is_local_file:
-        return duckdb.connect(database_str)
-    return duckdb.connect(f"md:{database_str}?token={token}")
+    return connect_duckdb(database, token=token)
 
 
 def fetch_existing_listing_ids(
@@ -277,10 +264,13 @@ def fetch_existing_listing_ids(
         if has_details_table:
             mode_clause = " AND (mode = ? OR mode IS NULL)" if scoped_mode else ""
             base_params: list[Any] = [scoped_mode] if scoped_mode else []
+            # Skip permanently gone 404/410 rows alongside ok rows so active stale ads
+            # aren't re-fetched on every run; still retry 403 and transient 429/5xx.
+            skip_statuses = "('ok', 'http_404', 'http_410')"
             if stale_days is not None and stale_days > 0:
                 sql = (
                     "SELECT source_listing_id FROM bronze.listing_details "
-                    f"WHERE source = 'olx' AND fetch_status = 'ok'{mode_clause} "
+                    f"WHERE source = 'olx' AND fetch_status IN {skip_statuses}{mode_clause} "
                     "GROUP BY source_listing_id "
                     "HAVING MAX(fetched_at) >= "
                     "(CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - (? * INTERVAL '1 day')"
@@ -289,7 +279,7 @@ def fetch_existing_listing_ids(
             else:
                 sql = (
                     "SELECT DISTINCT source_listing_id FROM bronze.listing_details "
-                    f"WHERE source = 'olx' AND fetch_status = 'ok'{mode_clause}"
+                    f"WHERE source = 'olx' AND fetch_status IN {skip_statuses}{mode_clause}"
                 )
                 rows = con.execute(sql, base_params).fetchall()
             existing_ids.update(str(row[0]).strip() for row in rows if row[0])
@@ -585,10 +575,14 @@ def _merge_listing_with_details(
         merged["mode"] = mode
 
     for key, value in details.items():
-        if key == "seller_segment":
+        if key in {"seller_segment", "seller_type"}:
             if value and value != "unknown":
                 merged[key] = value
             continue
+        if key == "district" and isinstance(value, str) and value.strip() == "Kraków":
+            existing_district = str(merged.get("district") or "").strip()
+            if existing_district and existing_district != "Kraków":
+                continue
 
         if value is None:
             continue
@@ -722,8 +716,11 @@ def enrich_listings(
                         max_consecutive_403 > 0
                         and counters["consecutive_403"] >= max_consecutive_403
                     )
-                else:
+                elif status_code in GONE_HTTP_STATUSES:
                     counters["consecutive_403"] = 0
+                    threshold_reached = False
+                else:
+                    # Transient 429/5xx after retries: keep going without resetting 403 wall count.
                     threshold_reached = False
 
             if threshold_reached:

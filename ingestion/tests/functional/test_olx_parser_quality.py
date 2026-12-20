@@ -1330,3 +1330,76 @@ def test_given_prerendered_ads_with_non_olx_url_or_missing_url_then_handled_safe
     assert listings[0]["rent_additional_currency"] == "PLN"
     assert "seller_name" not in listings[0]
     assert listings[0]["is_promoted"] is False
+
+
+def test_given_audit_parser_regressions_when_parsing_then_edge_cases_handled_safely() -> None:
+    from domus_dweller.sources.olx.parser import (
+        _apply_prerendered_data,
+        _extract_olx_listing_id,
+        _extract_price_fields,
+        _is_olx_url,
+        _normalize_olx_url,
+        extract_district_from_text,
+    )
+
+    # Protocol-relative off-site URLs must not be accepted or rewritten to olx.pl
+    assert _is_olx_url("//www.otodom.pl/pl/oferta/x-ID1.html") is False
+    assert _is_olx_url("//www.olx.pl/d/oferta/x-ID1.html") is True
+    assert _normalize_olx_url("//www.olx.pl/d/oferta/x-ID1.html") == (
+        "https://www.olx.pl/d/oferta/x-ID1.html"
+    )
+
+    # Listing ID extraction must use last -ID marker and drop query/fragment
+    assert (
+        _extract_olx_listing_id(
+            "https://www.olx.pl/d/oferta/mieszkanie-IDEALNE-CID3-IDabc123.html?reason=top#x"
+        )
+        == "olx-abc123"
+    )
+    assert (
+        _extract_olx_listing_id("https://www.olx.pl/d/oferta/flat-IDxyz99?reason=top#frag")
+        == "olx-xyz99"
+    )
+
+    # Dot thousands separators must not shrink prices by 1000x
+    assert _extract_price_fields("450.000 zł") == (450000.0, "PLN")
+    assert _extract_price_fields("1.200.000 zł") == (1200000.0, "PLN")
+    assert _extract_price_fields("2500.50 zł") == (2500.5, "PLN")
+
+    # Word-boundary seller heuristic must not misfire on "biurowiec"
+    assert _seller_segment_from_text("Biurowiec w centrum miasta") == "unknown"
+    assert _seller_segment_from_text("Biuro nieruchomości Kraków") == "professional"
+
+    # Typo regression: "osiedle Piastów" must match Mistrzejowice
+    assert extract_district_from_text("Mieszkanie osiedle Piastów") == "Mistrzejowice"
+    assert extract_district_from_text("Mieszkanie os. Piastów") == "Mistrzejowice"
+
+    # Ambiguous/negative parking strings must not default to True
+    def _parking_html(val: str) -> str:
+        return f'<html><body><p data-nx-name="P3">Parking: {val}</p></body></html>'
+
+    assert parse_detail_page(_parking_html("do ustalenia"))["parking"] is None
+    assert parse_detail_page(_parking_html("bez parkingu"))["parking"] is False
+
+    # Authoritative prerendered price must override bogus card price >= 100
+    card_item = {"price_total": 600.0, "currency": "PLN"}
+    _apply_prerendered_data(card_item, {"price_total": 3200.0, "currency": "PLN"})
+    assert card_item["price_total"] == 3200.0
+
+    # Card with explicit non-numeric price node ("Za darmo") must not scrape description text
+    free_card_html = """
+    <html><body>
+      <div data-testid="listing-grid">
+        <article data-cy="l-card" data-id="999">
+          <a data-testid="card-title-link" href="/d/oferta/test-ID999.html">
+            <h4>Mieszkanie</h4>
+          </a>
+          <p data-testid="ad-price">Za darmo</p>
+          <p>Kaucja 3000 zł</p>
+        </article>
+      </div>
+    </body></html>
+    """
+    free_listings = parse_search_results(free_card_html)
+    assert len(free_listings) == 1
+    assert free_listings[0]["price_total"] is None
