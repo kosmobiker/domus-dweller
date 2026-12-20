@@ -1,10 +1,7 @@
 import argparse
 import os
-import sys
 
-import duckdb
-from dotenv import load_dotenv
-
+from domus_dweller.db import connect_duckdb, is_local_duckdb_target
 from domus_dweller.geo.h3_index import ensure_h3_tables
 
 
@@ -12,29 +9,12 @@ def bootstrap_motherduck(*, database: str = "my_db", token: str | None = None) -
     """
     Bootstrap MotherDuck or Local DuckDB with Bronze (Raw) schema and tables.
     """
-    load_dotenv()
-    token = token or os.getenv("MOTHERDUCK_TOKEN")
-
-    if not token or token.lower() == "local":
+    resolved_token = token or os.getenv("MOTHERDUCK_TOKEN")
+    if is_local_duckdb_target(database, token=resolved_token):
         print(f"Connecting to local DuckDB file: {database}")
-        con = duckdb.connect(database)
     else:
         print(f"Connecting to MotherDuck database: {database}")
-        try:
-            con = duckdb.connect(f"md:{database}?token={token}")
-        except Exception as exc:
-            err_msg = str(exc)
-            if "PERMISSION_DENIED" in err_msg or "CREATE_SLT" in err_msg:
-                print(
-                    "\n[ERROR] MotherDuck authentication failed "
-                    "(PERMISSION_DENIED, RPC 'CREATE_SLT').\n"
-                    "The MOTHERDUCK_TOKEN is missing, revoked, deleted, or expired.\n"
-                    "Please verify your token in the MotherDuck Web Console "
-                    "(Settings -> Access Tokens)\n"
-                    "and update the MOTHERDUCK_TOKEN environment variable / GitHub secret.\n",
-                    file=sys.stderr,
-                )
-            raise
+    con = connect_duckdb(database, token=token)
 
     print(f"Connected to MotherDuck database: {database}")
 

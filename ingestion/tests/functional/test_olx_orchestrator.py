@@ -1198,7 +1198,8 @@ def test_orchestrator_cli_exits_zero_when_at_least_one_seed_succeeds(
     orchestrator.main()
 
     captured = capsys.readouterr()
-    assert captured.err == ""
+    assert "[ERROR]" not in captured.err
+    assert "[WARN] Partial fetch_error in mode sale: 3/4 seeds failed" in captured.err
     summary_payload = json.loads((parsed_dir / "olx_sale_summary.json").read_text(encoding="utf-8"))
     outcomes = {item["seed_name"]: item["outcome"] for item in summary_payload["seed_outcomes"]}
     assert outcomes == {
@@ -1576,3 +1577,44 @@ def test_orchestrator_slices_on_olx_25_page_ceiling_with_dist_30(
     band_urls = [u for u in fetched_urls if "filter_float_price" in u]
     assert len(band_urls) == expected_band_count
     assert all(parse_qs(urlparse(u).query).get("search[dist]") == ["30"] for u in band_urls)
+
+
+def test_fetch_page_does_not_retry_permanent_http_statuses() -> None:
+    for status_code in (403, 404, 410):
+        mock_session = MagicMock()
+        mock_response = MagicMock()
+        mock_response.status_code = status_code
+        mock_session.get.return_value = mock_response
+
+        with pytest.raises(RuntimeError, match=f"HTTP {status_code}"):
+            orchestrator.fetch_page(
+                "https://example.com",
+                session=mock_session,
+                max_retries=3,
+                retry_delay=0.0,
+            )
+        assert mock_session.get.call_count == 1
+
+
+def test_merge_unique_keeps_richest_duplicate_row() -> None:
+    from domus_dweller.merge_pages import _merge_unique
+
+    sparse = {
+        "source_listing_id": "olx-1",
+        "price_total": 3000.0,
+        "seller_segment": "unknown",
+    }
+    rich = {
+        "source_listing_id": "olx-1",
+        "price_total": 3000.0,
+        "area_sqm": 50.0,
+        "rooms": 2.0,
+        "district": "Krowodrza",
+        "latitude": 50.075,
+        "longitude": 19.925,
+        "seller_segment": "private",
+    }
+    merged = _merge_unique([sparse, rich])
+    assert len(merged) == 1
+    assert merged[0]["district"] == "Krowodrza"
+    assert merged[0]["seller_segment"] == "private"

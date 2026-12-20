@@ -43,7 +43,10 @@ def test_main_cli_parses_database_argument() -> None:
     ):
         main(["--database", "custom_target_db"])
 
-    mock_connect.assert_called_once_with("md:custom_target_db?token=fake-token")
+    mock_connect.assert_called_once_with(
+        "md:custom_target_db",
+        config={"motherduck_token": "fake-token"},
+    )
 
 
 def test_bootstrap_motherduck_auth_error_diagnostics(capsys: pytest.CaptureFixture[str]) -> None:

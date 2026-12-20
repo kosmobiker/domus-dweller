@@ -22,7 +22,7 @@ models:
                 values: ['flat', 'house']
 
   - name: gold_h3_daily_metrics
-    description: "Daily and rolling 30/90-day H3 metrics (res8 and res9) by mode and residential property type."
+    description: "Daily and rolling 30/90-day H3 metrics (res8 and res9, median of daily medians) by mode and residential property type."
     columns:
       - name: snapshot_date
         tests: [not_null]
@@ -48,7 +48,7 @@ models:
                 values: ['flat', 'house']
 
   - name: gold_area_trends
-    description: "Daily and weekly city/district residential market trends with turnover and rolling medians."
+    description: "Daily and weekly city/district residential market trends with turnover and rolling medians (median of daily/weekly medians)."
     columns:
       - name: period_grain
         tests:
@@ -62,6 +62,18 @@ models:
         tests: [not_null]
       - name: district
         tests: [not_null]
+      - name: mode
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['rent', 'sale']
+      - name: property_type
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['flat', 'house']
 
   - name: krakow_buy_vs_rent_h3
     description: "Primary Preset H3 map table comparing buying vs renting economics, gross yield, payback years, and GeoJSON hex boundaries."

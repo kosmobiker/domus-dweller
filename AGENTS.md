@@ -2,7 +2,7 @@
 
 This repository is for building a personal housing analytics system focused on Krakow and surrounding municipalities.
 
-Execution checklist: [docs/agent-todos.md](/home/user/domus-dweller/docs/agent-todos.md)
+Execution checklist: [docs/agent-todos.md](docs/agent-todos.md)
 
 ## Standing Rules
 

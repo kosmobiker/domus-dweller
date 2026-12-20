@@ -20,6 +20,9 @@ env:
   MOTHERDUCK_TOKEN: ${{ secrets.MOTHERDUCK_TOKEN }}
   UV_NO_DEV: "1"
 
+permissions:
+  contents: read
+
 # Prevent a delayed scheduled run from overlapping the next day's run.
 concurrency:
   group: daily-olx-motherduck
@@ -52,14 +55,19 @@ jobs:
       - name: Resolve run params
         id: prep
         shell: bash
+        env:
+          INPUT_DATE: ${{ github.event.inputs.date }}
+          INPUT_PAGES: ${{ github.event.inputs.pages }}
         run: |
-          RUN_DATE="${{ github.event.inputs.date }}"
-          PAGES="${{ github.event.inputs.pages }}"
-          if [ -z "$RUN_DATE" ]; then
-            RUN_DATE="$(date -u +%F)"
+          RUN_DATE="${INPUT_DATE:-$(date -u +%F)}"
+          PAGES="${INPUT_PAGES:-30}"
+          if ! [[ "$RUN_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error::Invalid date format: $RUN_DATE (expected YYYY-MM-DD)" >&2
+            exit 1
           fi
-          if [ -z "$PAGES" ]; then
-            PAGES="30"
+          if ! [[ "$PAGES" =~ ^[0-9]+$ ]] || [ "$PAGES" -lt 1 ]; then
+            echo "::error::Invalid pages value: $PAGES (expected positive integer)" >&2
+            exit 1
           fi
           echo "run_date=$RUN_DATE" >> "$GITHUB_OUTPUT"
           echo "pages=$PAGES" >> "$GITHUB_OUTPUT"
@@ -67,14 +75,22 @@ jobs:
           echo "Pages: $PAGES"
 
       - name: Parse OLX
-        run: make daily-olx-parse DATE=${{ steps.prep.outputs.run_date }} PAGES=${{ steps.prep.outputs.pages }}
+        id: parse_olx
+        env:
+          RUN_DATE: ${{ steps.prep.outputs.run_date }}
+          PAGES: ${{ steps.prep.outputs.pages }}
+        run: make daily-olx-parse DATE="$RUN_DATE" PAGES="$PAGES"
 
       # Enrichment is best-effort: parsed artifacts must still be uploaded and
       # sunk even if detail-page fetching fails or gets blocked upstream.
       - name: Enrich new listings (detail pages)
         continue-on-error: true
-        timeout-minutes: 60
-        run: make daily-olx-enrich DATE=${{ steps.prep.outputs.run_date }} MD_DATABASE=${{ env.MD_DATABASE }}
+        timeout-minutes: 45
+        env:
+          RUN_DATE: ${{ steps.prep.outputs.run_date }}
+        run: |
+          make motherduck-bootstrap MD_DATABASE="$MD_DATABASE"
+          make daily-olx-enrich DATE="$RUN_DATE" MD_DATABASE="$MD_DATABASE"
 
       - name: Write crawl summary
         if: always()
@@ -170,7 +186,8 @@ jobs:
 
           def _has_meaningful_district(row: dict) -> bool:
               dist = str(row.get("district") or "").strip()
-              return bool(dist) and dist != "Kraków"
+              city = str(row.get("city") or "").strip()
+              return bool(dist) and dist.casefold() != "kraków" and dist.casefold() != city.casefold()
 
           def _is_room(row: dict) -> bool:
               pt = str(row.get("property_type") or "").strip().lower()
@@ -236,6 +253,7 @@ jobs:
           PY
 
       - name: Upload parsed artifacts
+        if: steps.parse_olx.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: olx-parsed-${{ steps.prep.outputs.run_date }}
@@ -271,10 +289,12 @@ jobs:
           path: data/parsed/${{ needs.parse.outputs.run_date }}
 
       - name: Bootstrap MotherDuck schemas
-        run: make motherduck-bootstrap MD_DATABASE=${{ env.MD_DATABASE }}
+        run: make motherduck-bootstrap MD_DATABASE="$MD_DATABASE"
 
       - name: Sink to MotherDuck (with retries)
-        run: make daily-olx-sink-motherduck DATE=${{ needs.parse.outputs.run_date }} MD_DATABASE=${{ env.MD_DATABASE }}
+        env:
+          RUN_DATE: ${{ needs.parse.outputs.run_date }}
+        run: make daily-olx-sink-motherduck DATE="$RUN_DATE" MD_DATABASE="$MD_DATABASE"
 
   silver:
     runs-on: ubuntu-latest
@@ -298,7 +318,7 @@ jobs:
         run: uv sync --no-dev
 
       - name: Sync to Silver
-        run: make silver-sync MD_DATABASE=${{ env.MD_DATABASE }}
+        run: make silver-sync MD_DATABASE="$MD_DATABASE"
 
       - name: Check Silver freshness & coverage
         env:
@@ -335,7 +355,7 @@ jobs:
                   return val
               return date.fromisoformat(str(val)[:10])
 
-          con = duckdb.connect(f"md:{md_database}?token={token}")
+          con = duckdb.connect(f"md:{md_database}", config={"motherduck_token": token})
           try:
               freshness_rows: list[tuple[str, str, str]] = []
               stale_errors: list[str] = []
@@ -376,7 +396,10 @@ jobs:
                           AND longitude BETWEEN 19.3 AND 20.6
                           AND NOT (latitude = 0.0 AND longitude = 0.0)
                       ) AS has_coords,
-                      (NULLIF(NULLIF(TRIM(district), ''), 'Kraków') IS NOT NULL) AS has_district,
+                      (
+                          NULLIF(NULLIF(TRIM(district), ''), 'Kraków') IS NOT NULL
+                          AND LOWER(TRIM(district)) != LOWER(TRIM(COALESCE(city, '')))
+                      ) AS has_district,
                       (area_sqm IS NOT NULL) AS has_area,
                       (rooms IS NOT NULL) AS has_rooms,
                       COALESCE(NULLIF(LOWER(TRIM(seller_segment)), ''), 'unknown') AS seller_seg

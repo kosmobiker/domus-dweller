@@ -499,3 +499,70 @@ def test_load_rows_to_motherduck_auth_error_diagnostics(
         assert "MotherDuck authentication failed" in captured.err
     else:
         assert "MotherDuck authentication failed" not in captured.err
+
+
+def test_load_rows_to_motherduck_overrides_stale_date_keeps_richest_and_utf8(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "sink_hygiene.duckdb"
+    con = duckdb.connect(str(db_path))
+    con.execute("CREATE SCHEMA bronze;")
+    con.execute(
+        """
+        CREATE TABLE bronze.rent_bronze (
+            source VARCHAR,
+            source_listing_id VARCHAR,
+            source_url VARCHAR,
+            mode VARCHAR,
+            snapshot_date DATE,
+            layer VARCHAR,
+            ingested_at TIMESTAMP,
+            payload_hash VARCHAR,
+            raw_json JSON,
+            PRIMARY KEY (source, source_listing_id, snapshot_date)
+        );
+        """
+    )
+    con.close()
+
+    rows = [
+        {
+            "source": "olx",
+            "source_listing_id": "olx-utf8",
+            "source_url": "https://www.olx.pl/d/oferta/1.html",
+            "snapshot_date": "1999-01-01",
+            "title": "Łódka w Krakowie, Podgórze",
+            "price_total": 2500.0,
+            "area_sqm": 50.0,
+            "district": "Podgórze",
+            "seller_segment": "private",
+        },
+        {
+            "source": "olx",
+            "source_listing_id": "olx-utf8",
+            "source_url": "https://www.olx.pl/d/oferta/1.html",
+            "snapshot_date": "1999-01-01",
+            "title": "Sparser duplicate",
+            "price_total": 2500.0,
+            "seller_segment": "unknown",
+        },
+    ]
+    inserted = load_rows_to_motherduck(
+        rows,
+        mode="rent",
+        database=str(db_path),
+        snapshot_date=date(2026, 12, 20),
+        token="local",
+    )
+    assert inserted == 1
+
+    verify_con = duckdb.connect(str(db_path))
+    stored = verify_con.execute(
+        "SELECT snapshot_date, CAST(raw_json AS VARCHAR) FROM bronze.rent_bronze"
+    ).fetchall()
+    verify_con.close()
+
+    assert len(stored) == 1
+    assert stored[0][0] == date(2026, 12, 20)
+    assert "Podgórze" in stored[0][1]
+    assert json.loads(stored[0][1])["district"] == "Podgórze"

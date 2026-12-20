@@ -10,7 +10,8 @@ from typing import Any
 import duckdb
 import h3
 import pyarrow as pa
-from dotenv import load_dotenv
+
+from domus_dweller.db import connect_duckdb
 
 H3_RESOLUTIONS: tuple[int, int] = (8, 9)
 
@@ -117,22 +118,7 @@ def ensure_h3_tables(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def _connect_database(database: str, token: str | None = None) -> duckdb.DuckDBPyConnection:
-    load_dotenv()
-    resolved_token = token or os.getenv("MOTHERDUCK_TOKEN")
-    if not resolved_token or resolved_token.lower() == "local":
-        return duckdb.connect(database)
-    try:
-        return duckdb.connect(f"md:{database}?token={resolved_token}")
-    except Exception as exc:
-        err_msg = str(exc)
-        if "PERMISSION_DENIED" in err_msg or "CREATE_SLT" in err_msg:
-            print(
-                "\n[ERROR] MotherDuck authentication failed "
-                "(PERMISSION_DENIED, RPC 'CREATE_SLT').\n"
-                "Verify MOTHERDUCK_TOKEN in your environment or secrets.\n",
-                file=sys.stderr,
-            )
-        raise
+    return connect_duckdb(database, token=token)
 
 
 def _table_exists(con: duckdb.DuckDBPyConnection, schema_name: str, table_name: str) -> bool:
@@ -257,14 +243,27 @@ def sync_h3_tables(
 
         if coord_records:
             coords_arrow = pa.Table.from_pylist(coord_records)  # noqa: F841
-            con.execute(
-                """
-                INSERT INTO bronze.coord_h3_index
-                    (coord_key, latitude, longitude, h3_cell_res8, h3_cell_res9)
-                SELECT coord_key, latitude, longitude, h3_cell_res8, h3_cell_res9
-                FROM coords_arrow
-                """
-            )
+            con.execute("BEGIN TRANSACTION")
+            try:
+                con.execute(
+                    """
+                    INSERT INTO bronze.coord_h3_index
+                        (coord_key, latitude, longitude, h3_cell_res8, h3_cell_res9)
+                    SELECT coord_key, latitude, longitude, h3_cell_res8, h3_cell_res9
+                    FROM coords_arrow
+                    ON CONFLICT (coord_key) DO NOTHING
+                    """
+                )
+                con.execute("COMMIT")
+            except Exception:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception as rollback_exc:
+                    print(
+                        f"[WARN] Failed to rollback H3 coord transaction: {rollback_exc}",
+                        file=sys.stderr,
+                    )
+                raise
 
         missing_cells = _fetch_missing_h3_cells(con)
         cell_records = [build_h3_cell_geometry(cell_id) for cell_id in missing_cells]
@@ -274,9 +273,23 @@ def sync_h3_tables(
                 "h3_cell, resolution, parent_res8, center_lat, center_lon, "
                 "polygon_lonlat_json, geojson_geometry"
             )
-            con.execute(
-                f"INSERT INTO bronze.h3_cell_geometry ({cols}) SELECT {cols} FROM cells_arrow"
-            )
+            con.execute("BEGIN TRANSACTION")
+            try:
+                con.execute(
+                    f"INSERT INTO bronze.h3_cell_geometry ({cols}) "
+                    f"SELECT {cols} FROM cells_arrow "
+                    "ON CONFLICT (h3_cell) DO NOTHING"
+                )
+                con.execute("COMMIT")
+            except Exception:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception as rollback_exc:
+                    print(
+                        f"[WARN] Failed to rollback H3 geometry transaction: {rollback_exc}",
+                        file=sys.stderr,
+                    )
+                raise
 
         total_coords_row = con.execute("SELECT COUNT(*) FROM bronze.coord_h3_index").fetchone()
         total_cells_row = con.execute("SELECT COUNT(*) FROM bronze.h3_cell_geometry").fetchone()

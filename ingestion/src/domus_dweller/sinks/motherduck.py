@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from typing import Any
 
 import duckdb
+
+from domus_dweller.db import connect_duckdb
+from domus_dweller.merge_pages import row_richness_score
 
 REQUIRED_FIELDS = ("source", "source_listing_id", "source_url", "mode", "snapshot_date", "layer")
 REQUIRED_SINK_COLUMNS = (
@@ -46,11 +48,11 @@ def _normalize_row(
     base = dict(row)
     base["mode"] = mode
     base.setdefault("layer", "bronze")
-    base.setdefault("snapshot_date", snapshot_date.isoformat())
+    base["snapshot_date"] = snapshot_date.isoformat()
     base["ingested_at"] = ingested_at.astimezone(UTC).isoformat()
 
     # We store the full row in raw_json
-    base["raw_json"] = json.dumps(row)
+    base["raw_json"] = json.dumps(row, ensure_ascii=False, default=str)
     base["payload_hash"] = _payload_hash(base)
 
     # Ensure required fields are present
@@ -89,12 +91,7 @@ def load_rows_to_motherduck(
     if mode not in {"rent", "sale"}:
         raise ValueError(f"`mode` must be `rent` or `sale`, got: {mode}")
 
-    from dotenv import load_dotenv
-
-    load_dotenv()
-    token = token or os.getenv("MOTHERDUCK_TOKEN")
-
-    effective_snapshot_date = snapshot_date or date.today()
+    effective_snapshot_date = snapshot_date or datetime.now(UTC).date()
     effective_ingested_at = ingested_at or datetime.now(UTC)
 
     normalized_rows = [
@@ -108,34 +105,21 @@ def load_rows_to_motherduck(
     ]
 
     # Deduplicate normalized rows by primary key (source, source_listing_id, snapshot_date)
-    # in case listings appear across multiple search pages.
+    # keeping the richest payload when duplicates appear across search pages.
     deduped_rows: dict[tuple[Any, Any, Any], dict[str, Any]] = {}
+    deduped_scores: dict[tuple[Any, Any, Any], int] = {}
     for row in normalized_rows:
         key = (row.get("source"), row.get("source_listing_id"), row.get("snapshot_date"))
-        deduped_rows[key] = row
+        score = row_richness_score(row)
+        if key not in deduped_rows or score > deduped_scores[key]:
+            deduped_rows[key] = row
+            deduped_scores[key] = score
     unique_rows = list(deduped_rows.values())
 
     import pyarrow as pa
 
     # Connect to MotherDuck or Local File
-    if not token or token.lower() == "local":
-        con = duckdb.connect(database)
-    else:
-        try:
-            con = duckdb.connect(f"md:{database}?token={token}")
-        except Exception as exc:
-            err_msg = str(exc)
-            if "PERMISSION_DENIED" in err_msg or "CREATE_SLT" in err_msg:
-                print(
-                    "\n[ERROR] MotherDuck authentication failed "
-                    "(PERMISSION_DENIED, RPC 'CREATE_SLT').\n"
-                    "The MOTHERDUCK_TOKEN is missing, revoked, deleted, or expired.\n"
-                    "Please verify your token in the MotherDuck Web Console "
-                    "(Settings -> Access Tokens)\n"
-                    "and update the MOTHERDUCK_TOKEN environment variable / GitHub secret.\n",
-                    file=sys.stderr,
-                )
-            raise
+    con = connect_duckdb(database, token=token)
 
     try:
         table_name = f"bronze.{mode}_bronze"

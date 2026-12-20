@@ -52,10 +52,6 @@ def _run_dbt_build(tmp_path: Path, db_path: str) -> None:
         shutil.copytree(REPO_ROOT / "transform", dbt_dir, ignore=_TRANSFORM_IGNORE)
     env = os.environ.copy()
     env["DEV_DB"] = db_path
-    deps = subprocess.run(
-        ["uv", "run", "dbt", "deps"], cwd=dbt_dir, env=env, capture_output=True, text=True
-    )
-    assert deps.returncode == 0, deps.stderr + deps.stdout
     res = subprocess.run(
         ["uv", "run", "dbt", "build", "--no-partial-parse"],
         cwd=dbt_dir,
@@ -117,14 +113,18 @@ def test_gold_buy_vs_rent_excludes_rooms_commercial_and_computes_h3_kpis(tmp_pat
     # Seed Day 1 (2026-11-28), Day 2 (2026-11-30), Day 3 (2026-12-01)
     # Cell A: Stare Miasto (50.052, 19.945) -> 5 rent flats + 5 sale flats (incl. 1 "z garażem")
     # Cell C: Czyżyny (50.088, 20.015) -> 5 rent houses + 5 sale houses (separate property_type)
+    # Cell W: Wieliczka (49.987, 20.065) -> 5 rent + 5 sale flats (non-Kraków, 12% yield)
     # Exclusions: 1 room, 1 commercial office ("lokal biurowy"), 1 extreme outlier, 1 Opole listing
     cell_a_lat, cell_a_lon = 50.0520, 19.9450
     cell_b_lat, cell_b_lon = 50.0440, 19.9610
     cell_c_lat, cell_c_lon = 50.0880, 20.0150
+    cell_w_lat, cell_w_lon = 49.9870, 20.0650
     cell_a_res8, cell_a_res9 = assign_h3_cells(cell_a_lat, cell_a_lon)
+    cell_w_res8, _ = assign_h3_cells(cell_w_lat, cell_w_lon)
     assert cell_a_res8 is not None and cell_a_res9 is not None
+    assert cell_w_res8 is not None
 
-    days = ("2026-11-28", "2026-11-30", "2026-12-01")
+    days = ("2026-11-27", "2026-11-28", "2026-11-30", "2026-12-01")
 
     for day_idx, day in enumerate(days):
         con = duckdb.connect(db_path)
@@ -132,7 +132,7 @@ def test_gold_buy_vs_rent_excludes_rooms_commercial_and_computes_h3_kpis(tmp_pat
         # +700 czynsz => base 60/m², total 3700 (74/m²)
         for idx in range(5):
             lid = f"ra_{idx}"
-            base_price = 3200.0 if (idx == 0 and day_idx < 2) else 3000.0
+            base_price = 3200.0 if (idx == 0 and day_idx < 3) else 3000.0
             _insert_bronze(
                 con,
                 listing_id=lid,
@@ -181,7 +181,7 @@ def test_gold_buy_vs_rent_excludes_rooms_commercial_and_computes_h3_kpis(tmp_pat
                     district="Stare Miasto",
                     lat=cell_a_lat,
                     lon=cell_a_lon,
-                    market_type="secondary" if idx < 3 else "primary",
+                    market_type="Wtórny" if idx < 3 else "Pierwotny",
                     seller_segment="professional" if idx >= 2 else "private",
                 ),
             )
@@ -225,7 +225,7 @@ def test_gold_buy_vs_rent_excludes_rooms_commercial_and_computes_h3_kpis(tmp_pat
                     district="Podgórze",
                     lat=cell_b_lat,
                     lon=cell_b_lon,
-                    market_type="secondary",
+                    market_type="Wtórny",
                 ),
             )
 
@@ -267,9 +267,75 @@ def test_gold_buy_vs_rent_excludes_rooms_commercial_and_computes_h3_kpis(tmp_pat
                     district="Czyżyny",
                     lat=cell_c_lat,
                     lon=cell_c_lon,
-                    market_type="primary",
+                    market_type="Pierwotny",
                 ),
             )
+
+        # Cell W (Wieliczka, non-Kraków, district=NULL): 5 rent + 5 sale flats at 12.0% yield.
+        # Must stay in krakow_buy_vs_rent_district and listing_value_opportunities,
+        # and MUST NOT contaminate krakow_benchmark_yield_pct!
+        for idx in range(5):
+            _insert_bronze(
+                con,
+                listing_id=f"rw_{idx}",
+                mode="rent",
+                snapshot_date=day,
+                payload=_base_payload(
+                    listing_id=f"rw_{idx}",
+                    mode="rent",
+                    property_type="flat",
+                    title=f"Wieliczka mieszkanie wynajem #{idx}",
+                    price_total=4000.0,
+                    area_sqm=50.0,
+                    rooms=2,
+                    city="Wieliczka",
+                    district=None,
+                    lat=cell_w_lat,
+                    lon=cell_w_lon,
+                ),
+            )
+            _insert_bronze(
+                con,
+                listing_id=f"sw_{idx}",
+                mode="sale",
+                snapshot_date=day,
+                payload=_base_payload(
+                    listing_id=f"sw_{idx}",
+                    mode="sale",
+                    property_type="flat",
+                    title=f"Wieliczka mieszkanie sprzedaż #{idx}",
+                    price_total=400000.0,
+                    area_sqm=50.0,
+                    rooms=2,
+                    city="Wieliczka",
+                    district=None,
+                    lat=cell_w_lat,
+                    lon=cell_w_lon,
+                    market_type="Pierwotny",
+                ),
+            )
+
+        # Add one Wieliczka sale flat without coords or district to verify district fallback join
+        _insert_bronze(
+            con,
+            listing_id="sw_nocoord",
+            mode="sale",
+            snapshot_date=day,
+            payload=_base_payload(
+                listing_id="sw_nocoord",
+                mode="sale",
+                property_type="flat",
+                title="Wieliczka mieszkanie bez koordynatów",
+                price_total=400000.0,
+                area_sqm=50.0,
+                rooms=2,
+                city="Wieliczka",
+                district=None,
+                lat=None,
+                lon=None,
+                market_type="Pierwotny",
+            ),
+        )
 
         # Edge rows that MUST stay in Silver, MUST be excluded from Gold:
         # 1) room listing
@@ -310,7 +376,7 @@ def test_gold_buy_vs_rent_excludes_rooms_commercial_and_computes_h3_kpis(tmp_pat
                 district="Stare Miasto",
                 lat=cell_a_lat,
                 lon=cell_a_lon,
-                market_type="secondary",
+                market_type="Wtórny",
             ),
         )
         # 3) extreme area outlier
@@ -372,7 +438,7 @@ def test_gold_buy_vs_rent_excludes_rooms_commercial_and_computes_h3_kpis(tmp_pat
                 district="Stare Miasto",
                 lat=cell_a_lat,
                 lon=cell_a_lon,
-                market_type="secondary",
+                market_type="Wtórny",
             ),
         )
 
@@ -396,6 +462,67 @@ def test_gold_buy_vs_rent_excludes_rooms_commercial_and_computes_h3_kpis(tmp_pat
                     lat=cell_a_lat,
                     lon=cell_a_lon,
                     rent_additional=600.0,
+                ),
+            )
+            # Listing in a separate district (Bronowice) active only on Day 1,
+            # so its delisting occurs on a day with 0 active Bronowice listings.
+            _insert_bronze(
+                con,
+                listing_id="delisted_solo_district",
+                mode="rent",
+                snapshot_date="2026-11-28",
+                payload=_base_payload(
+                    listing_id="delisted_solo_district",
+                    mode="rent",
+                    property_type="flat",
+                    title="Samotne mieszkanie Bronowice",
+                    price_total=2600.0,
+                    area_sqm=40.0,
+                    rooms=2,
+                    city="Kraków",
+                    district="Bronowice",
+                    lat=50.0820,
+                    lon=19.8950,
+                ),
+            )
+            # Listing that flips property_type flat->house before delisting (must count once).
+            _insert_bronze(
+                con,
+                listing_id="delisted_pt_flip",
+                mode="rent",
+                snapshot_date="2026-11-27",
+                payload=_base_payload(
+                    listing_id="delisted_pt_flip",
+                    mode="rent",
+                    property_type="flat",
+                    title="Dwupoziomowy lokal Zwierzyniec",
+                    price_total=4500.0,
+                    area_sqm=80.0,
+                    rooms=3,
+                    city="Kraków",
+                    district="Zwierzyniec",
+                    lat=50.0560,
+                    lon=19.8950,
+                ),
+            )
+        if day_idx == 1:
+            _insert_bronze(
+                con,
+                listing_id="delisted_pt_flip",
+                mode="rent",
+                snapshot_date="2026-11-28",
+                payload=_base_payload(
+                    listing_id="delisted_pt_flip",
+                    mode="rent",
+                    property_type="house",
+                    title="Dwupoziomowy lokal Zwierzyniec",
+                    price_total=4500.0,
+                    area_sqm=80.0,
+                    rooms=3,
+                    city="Kraków",
+                    district="Zwierzyniec",
+                    lat=50.0560,
+                    lon=19.8950,
                 ),
             )
 
@@ -543,6 +670,37 @@ def test_gold_buy_vs_rent_excludes_rooms_commercial_and_computes_h3_kpis(tmp_pat
     ).fetchone()[0]
     assert h3_daily_cnt == 2  # rent + sale for flat
 
+    # Verify krakow_benchmark_yield_pct ignores non-Kraków Wieliczka (12% yield).
+    krk_bench = con.execute(
+        """
+        SELECT DISTINCT krakow_benchmark_yield_pct
+        FROM gold.krakow_buy_vs_rent_h3
+        WHERE h3_resolution = 8 AND property_type = 'flat'
+        """
+    ).fetchone()[0]
+    assert krk_bench == 6.0
+
+    # Verify NULL-district Wieliczka row stays in krakow_buy_vs_rent_district
+    wieliczka = con.execute(
+        """
+        SELECT district, rent_listing_count, sale_listing_count, sale_primary_market_share_pct
+        FROM gold.krakow_buy_vs_rent_district
+        WHERE city = 'Wieliczka' AND property_type = 'flat'
+        """
+    ).fetchone()
+    assert wieliczka == ("Wieliczka", 5, 6, 100.0)
+
+    # Verify NULL-district Wieliczka listing falls back to coalesced district benchmark
+    sw_nocoord = con.execute(
+        """
+        SELECT benchmark_scope, local_benchmark_price_sqm
+        FROM gold.listing_value_opportunities
+        WHERE source_listing_id = 'sw_nocoord'
+        """
+    ).fetchone()
+    assert sw_nocoord == ("district", 8000.0)
+
+    # Verify daily and weekly trends count delisted_soon EXACTLY ONCE (no fan-out inflation!)
     area_trend_cnt = con.execute(
         """
         SELECT
@@ -557,10 +715,9 @@ def test_gold_buy_vs_rent_excludes_rooms_commercial_and_computes_h3_kpis(tmp_pat
         """
     ).fetchone()
     assert area_trend_cnt[0] >= 3
-    assert area_trend_cnt[1] >= 1
-    assert area_trend_cnt[2] >= 1
+    assert area_trend_cnt[1] == 1
+    assert area_trend_cnt[2] == 1
 
-    # Verify weekly trend also rolls up delisted_soon
     weekly_delisted = con.execute(
         """
         SELECT COALESCE(SUM(delisted_listings), 0)
@@ -571,7 +728,32 @@ def test_gold_buy_vs_rent_excludes_rooms_commercial_and_computes_h3_kpis(tmp_pat
           AND period_grain = 'weekly'
         """
     ).fetchone()[0]
-    assert weekly_delisted >= 1
+    assert weekly_delisted == 1
+
+    # Solo-district delisting must survive even with 0 active Bronowice listings on delist day
+    solo_delisted = con.execute(
+        """
+        SELECT COALESCE(SUM(delisted_listings), 0)
+        FROM gold.gold_area_trends
+        WHERE district = 'Bronowice'
+          AND mode = 'rent'
+          AND property_type = 'flat'
+          AND period_grain = 'daily'
+        """
+    ).fetchone()[0]
+    assert solo_delisted == 1
+
+    # Listing flipping flat->house must only be counted ONCE when delisted (in its latest type)
+    flip_delisted = con.execute(
+        """
+        SELECT COALESCE(SUM(delisted_listings), 0)
+        FROM gold.gold_area_trends
+        WHERE district = 'Zwierzyniec'
+          AND mode = 'rent'
+          AND period_grain = 'daily'
+        """
+    ).fetchone()[0]
+    assert flip_delisted == 1
 
     # 6. Check gold.listing_value_opportunities: sa_0 (10,000/m² in 12,000/m² hex with 60/m² rent)
     # -> price_vs_benchmark_pct = -16.7%, estimated_listing_gross_yield_pct = 7.20%

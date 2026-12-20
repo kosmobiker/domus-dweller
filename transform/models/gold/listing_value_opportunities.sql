@@ -129,5 +129,5 @@ LEFT JOIN {{ ref('krakow_buy_vs_rent_h3') }} h3b
  AND h3b.property_type = l.property_type
 LEFT JOIN {{ ref('krakow_buy_vs_rent_district') }} db
   ON db.city = l.city
- AND db.district = l.district
+ AND db.district = COALESCE(l.district, l.city)
  AND db.property_type = l.property_type

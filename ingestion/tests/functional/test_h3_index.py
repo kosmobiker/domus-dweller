@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime
 
 import duckdb
@@ -134,5 +135,10 @@ def test_sync_h3_tables_indexes_bronze_details_and_silver_history_idempotently(t
     assert stats2["cells_added"] == 0
     assert stats2["total_coords"] == 3
 
-    # CLI entrypoint works cleanly against local DuckDB
-    h3_main(["--database", db_path, "--token", "local"])
+    # CLI entrypoint works cleanly against local DuckDB even when MOTHERDUCK_TOKEN is set
+    monkeypatch_env = os.environ.copy()
+    monkeypatch_env["MOTHERDUCK_TOKEN"] = "should-not-hit-motherduck"
+    from unittest.mock import patch
+
+    with patch.dict(os.environ, monkeypatch_env, clear=True):
+        h3_main(["--database", db_path])

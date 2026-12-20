@@ -55,6 +55,7 @@ transform/target/
 transform/dbt_packages/
 transform/logs/
 transform/dbt_modules/
+transform/.user.yml
 
 # Agent configs
 .agents/

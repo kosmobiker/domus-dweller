@@ -23,7 +23,7 @@ def _seller_segment_from_text(seller_text: str) -> str:
     normalized = seller_text.casefold()
     if "osoba prywatna" in normalized or "prywat" in normalized:
         return "private"
-    if "firma" in normalized or "biuro" in normalized or "agenc" in normalized:
+    if re.search(r"\b(?:firma|biuro|biura|agencj\w*)\b", normalized):
         return "professional"
     return "unknown"
 
@@ -36,7 +36,7 @@ def _seller_type_from_text(seller_text: str, *, is_business: bool | None = None)
         return "private"
     if "deweloper" in normalized:
         return "developer"
-    if "firma" in normalized or "biuro" in normalized or "agenc" in normalized:
+    if re.search(r"\b(?:firma|biuro|biura|agencj\w*)\b", normalized):
         return "agency"
     return "unknown"
 
@@ -90,11 +90,16 @@ def parse_detail_page(raw_html: str) -> dict:
     city = _clean_text(location.get("cityName")) or _extract_page_city(tree)
     path_name = _clean_text(location.get("pathName"))
     district = _clean_text(location.get("districtName"))
+    is_krakow_scope = city is None or city.casefold() in {"kraków", "krakow"}
     if district is None or district == "Kraków":
+        # Avoid scanning the full free-text description for districts: ads frequently
+        # mention nearby landmarks ("15 min do Starego Miasta" or "blisko Kazimierza").
         inferred_district = extract_district_from_text(path_name) or extract_district_from_text(
-            evidence_text
+            detail_title
         )
-        if inferred_district is not None:
+        if inferred_district is not None and (
+            is_krakow_scope or inferred_district not in KRAKOW_DISTRICTS
+        ):
             district = inferred_district
     location_approx = path_name or _build_location_approx(city=city, district=district)
 
@@ -213,8 +218,6 @@ def _parse_card_listings(tree: HTMLParser) -> list[dict]:
             price_total, currency = _extract_price_fields(price_node.text(strip=True))
         else:
             price_total, currency = _extract_price_fields(seller_text)
-        if price_total is None and seller_text:
-            price_total, currency = _extract_price_fields(seller_text)
 
         area_sqm = _extract_area_sqm(seller_text)
         rooms = _extract_rooms_from_text(seller_text)
@@ -328,6 +331,8 @@ def _parse_jsonld_offers(tree: HTMLParser, *, page_city: str | None) -> list[dic
 
 def _normalize_olx_url(url: str) -> str:
     cleaned = url.strip()
+    if cleaned.startswith("//"):
+        return f"https:{cleaned}"
     if cleaned.startswith("/"):
         return f"https://www.olx.pl{cleaned}"
     return cleaned
@@ -335,8 +340,13 @@ def _normalize_olx_url(url: str) -> str:
 
 def _is_olx_url(url: str) -> bool:
     """Accept absolute olx.pl URLs (any subdomain) and site-relative paths only."""
-    if not url or url.startswith("/"):
-        return bool(url)
+    if not url:
+        return False
+    if url.startswith("//"):
+        host = (urlparse(f"https:{url}").hostname or "").casefold()
+        return host == "olx.pl" or host.endswith(".olx.pl")
+    if url.startswith("/"):
+        return True
     host = (urlparse(url).hostname or "").casefold()
     return host == "olx.pl" or host.endswith(".olx.pl")
 
@@ -344,11 +354,12 @@ def _is_olx_url(url: str) -> bool:
 def _extract_olx_listing_id(source_url: str) -> str:
     if not _is_olx_url(source_url):
         return ""
+    clean_url = source_url.split("?", 1)[0].split("#", 1)[0]
     marker = "-ID"
-    marker_index = source_url.find(marker)
+    marker_index = clean_url.rfind(marker)
     if marker_index == -1:
         return ""
-    suffix = source_url[marker_index + len(marker) :]
+    suffix = clean_url[marker_index + len(marker) :]
     raw_id = suffix.split(".html", 1)[0].split("/", 1)[0].strip()
     if not raw_id:
         return ""
@@ -359,14 +370,17 @@ def _extract_price_fields(text: str) -> tuple[float | None, str | None]:
     if not text:
         return None, None
     normalized = text.replace("\xa0", " ")
+    # Collapse Polish dot/space thousands separators ("450.000 zł", "1 200 000 zł")
+    # while leaving decimal prices like "2500.50 zł" intact.
+    normalized = re.sub(r"(?<=\d)[.\s](?=\d{3}(?!\d))", "", normalized)
     match = re.search(
-        r"(\d[\d\s]*(?:[.,]\d+)?)\s*(zł|pln|zl)(?![\s]*(?:/|za\s*)m(?:²|2|\b))",
+        r"(\d+(?:[.,]\d+)?)\s*(zł|pln|zl)(?![\s]*(?:/|za\s*)m(?:²|2|\b))",
         normalized,
         flags=re.IGNORECASE,
     )
     if not match:
         return None, None
-    raw_num = match.group(1).replace(" ", "").replace(",", ".")
+    raw_num = match.group(1).replace(",", ".")
     try:
         return float(raw_num), "PLN"
     except ValueError:
@@ -556,7 +570,9 @@ def _extract_additional_rent(
             if parsed[0] is not None:
                 return parsed
 
-    if not evidence_text:
+    # Sale listings have a "rynek" param and should not scrape description text
+    # for recurring admin rent ("czynsz administracyjny wliczony ... 625 000 zł").
+    if not evidence_text or "rynek" in {k.casefold() for k in detail_params}:
         return None, None
 
     normalized_text = evidence_text.replace("\xa0", " ")
@@ -564,17 +580,23 @@ def _extract_additional_rent(
         (
             r"(?:czynsz\s+administracyjny|czynsz\s*\(dodatkowo\)|"
             r"op(?:ł|l)ata\s+administracyjna|op(?:ł|l)aty\s+administracyjne)"
-            r"\D{0,20}(\d[\d\s]{1,10})\s*(zł|pln)"
+            r"(?!\s*(?:wliczon|zawart|w\s+cenie))"
+            r"\s*(?:[:=-]|wynosi|ok\.?|oko(?:ł|l)o|to)?\s*"
+            r"(\d[\d\s]{0,6}(?:[.,]\d{1,2})?)\s*(zł|pln)"
         ),
         normalized_text,
         flags=re.IGNORECASE,
     )
     if match is None:
         return None, None
-    digits = re.sub(r"\D", "", match.group(1))
-    if not digits:
+    raw_num = match.group(1).replace(" ", "").replace(",", ".")
+    try:
+        amount = float(raw_num)
+    except ValueError:
         return None, None
-    return float(digits), "PLN"
+    if amount <= 0 or amount > 5000:
+        return None, None
+    return amount, "PLN"
 
 
 def _extract_yes_no(text: str | None) -> bool | None:
@@ -591,17 +613,27 @@ def _extract_yes_no(text: str | None) -> bool | None:
 
 
 def _extract_parking(parking_text: str | None) -> bool | None:
-    """Parking values are free text ("tak", "nie", "brak", "w garażu").
+    """Parking values are free text ("tak", "nie", "brak", "w garażu", "do ustalenia").
 
-    Presence of the key does not mean a parking spot: "nie" and "brak" are explicit
-    negatives and must not become True.
+    Presence of the key does not mean a parking spot: explicit negatives return False
+    and ambiguous values return None instead of defaulting to True.
     """
     if not parking_text or not parking_text.strip():
         return None
     answer = _extract_yes_no(parking_text)
     if answer is not None:
         return answer
-    return "brak" not in parking_text.casefold()
+    normalized = parking_text.casefold()
+    if re.search(r"\b(?:brak|bez\s+(?:parking\w*|miejsc\w*))\b", normalized):
+        return False
+    if re.search(r"\b(?:do\s+ustalenia|uzgodnien\w*|inne)\b", normalized):
+        return None
+    if re.search(
+        r"(?:gara[zż]|podziemn|naziemn|niezadaszon|zewn[eę]trzn|parking|miejsc|ulic|prywatn|strze[zż]on)",
+        normalized,
+    ):
+        return True
+    return None
 
 
 def _extract_building_floors(text: str | None) -> int | None:
@@ -1064,9 +1096,7 @@ def _apply_prerendered_data(item: dict, data: dict) -> None:
     if data.get("longitude") is not None and item.get("longitude") is None:
         item["longitude"] = data["longitude"]
 
-    if data.get("price_total") is not None and (
-        item.get("price_total") is None or item.get("price_total") < 100
-    ):
+    if data.get("price_total") is not None:
         item["price_total"] = data["price_total"]
         if data.get("currency"):
             item["currency"] = data["currency"]
@@ -1244,7 +1274,7 @@ DISTRICT_EXTRACTION_RULES: list[tuple[re.Pattern[str], str]] = [
     _compile_district_rule(r"zab[lł]oci(?:e|u|a)", "Podgórze"),
     _compile_district_rule(r"czy[zż]yn(?:y|ach|ami|om)?", "Czyżyny"),
     _compile_district_rule(r"mistrzejowic(?:e|ach|ami|om)?", "Mistrzejowice"),
-    _compile_district_rule(r"os(?:\.|\s+iedle)?\s+piast[oó]w", "Mistrzejowice"),
+    _compile_district_rule(r"os(?:\.|iedle)?\s+piast[oó]w", "Mistrzejowice"),
     _compile_district_rule(r"bie[nń]czyc(?:e|ach|ami|om)?", "Bieńczyce"),
     _compile_district_rule(r"swoszowic(?:e|ach|ami|om)?", "Swoszowice"),
     _compile_district_rule(r"grzeg[oó]rz(?:ki|kach|kami|ek|kom)", "Grzegórzki"),

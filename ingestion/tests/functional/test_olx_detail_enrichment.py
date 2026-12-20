@@ -2410,3 +2410,173 @@ def test_fetch_existing_listing_ids_is_mode_scoped(monkeypatch, tmp_path: Path) 
         "sil-sale",
         "br-sale",
     }
+
+
+def test_detail_description_landmarks_and_rent_phrases_have_no_false_positives() -> None:
+    from domus_dweller.sources.olx.parser import _extract_additional_rent
+
+    # Non-Kraków listing mentioning Kraków landmark in description must NOT get Stare Miasto
+    non_krk_state = json.dumps(
+        json.dumps(
+            {
+                "ad": {
+                    "ad": {
+                        "location": {
+                            "cityName": "Wieliczka",
+                            "districtName": None,
+                            "pathName": "Małopolskie, Wieliczka",
+                        }
+                    }
+                }
+            }
+        )
+    )
+    non_krk_html = f"""
+    <html><body>
+      <script type="application/ld+json">
+        {{
+          "@type": "Product",
+          "name": "Ładne mieszkanie",
+          "description": "15 minut do Starego Miasta i Kazimierza."
+        }}
+      </script>
+      <script>window.__PRERENDERED_STATE__ = {non_krk_state};</script>
+    </body></html>
+    """
+    non_krk = parse_detail_page(non_krk_html)
+    assert non_krk["city"] == "Wieliczka"
+    assert non_krk["district"] == "Wieliczka"
+
+    # Sale listing mentioning "czynsz administracyjny wliczony ... 625 000 zł"
+    assert _extract_additional_rent(
+        detail_params={"rynek": "Wtórny"},
+        evidence_text="Czynsz administracyjny: 650 zł",
+    ) == (None, None)
+    assert _extract_additional_rent(
+        detail_params={},
+        evidence_text="Czynsz administracyjny wliczony w cenę 625 000 zł",
+    ) == (None, None)
+    assert _extract_additional_rent(
+        detail_params={},
+        evidence_text="Czynsz administracyjny wynosi 88 520 zł",
+    ) == (None, None)
+    assert _extract_additional_rent(
+        detail_params={},
+        evidence_text="Czynsz administracyjny: 650,50 zł",
+    ) == (650.5, "PLN")
+
+
+def test_given_404_410_and_transient_http_errors_when_enriching_then_handled_gracefully(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    import duckdb
+
+    db_path = tmp_path / "transient_and_gone.duckdb"
+    now = datetime.now(UTC)
+
+    def _ts(days_ago: int) -> str:
+        return (now - timedelta(days=days_ago)).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+    enrich.record_detail_fetches(
+        [
+            {
+                "source": "olx",
+                "source_listing_id": "olx-gone-404",
+                "mode": "rent",
+                "detail_json": None,
+                "fetched_at": _ts(1),
+                "fetch_status": "http_404",
+            },
+            {
+                "source": "olx",
+                "source_listing_id": "olx-gone-410",
+                "mode": "rent",
+                "detail_json": None,
+                "fetched_at": _ts(1),
+                "fetch_status": "http_410",
+            },
+            {
+                "source": "olx",
+                "source_listing_id": "olx-429",
+                "mode": "rent",
+                "detail_json": None,
+                "fetched_at": _ts(1),
+                "fetch_status": "http_429",
+            },
+            {
+                "source": "olx",
+                "source_listing_id": "olx-403",
+                "mode": "rent",
+                "detail_json": None,
+                "fetched_at": _ts(1),
+                "fetch_status": "http_403",
+            },
+        ],
+        database=db_path,
+    )
+    assert enrich.fetch_existing_listing_ids(database=db_path, mode="rent", stale_days=14) == {
+        "olx-gone-404",
+        "olx-gone-410",
+    }
+
+    # Transient HTTP 429/503 must be recorded and skipped without aborting the batch.
+    listings = [
+        {
+            "source": "olx",
+            "source_listing_id": "olx-t1",
+            "source_url": "https://www.olx.pl/d/oferta/t1-ID1.html",
+        },
+        {
+            "source": "olx",
+            "source_listing_id": "olx-t2",
+            "source_url": "https://www.olx.pl/d/oferta/t2-ID2.html",
+        },
+        {
+            "source": "olx",
+            "source_listing_id": "olx-ok",
+            "source_url": "https://www.olx.pl/d/oferta/ok-ID3.html",
+        },
+    ]
+
+    def _fake_fetch(url: str, *_args, **_kwargs) -> str:
+        if "ID1" in url:
+            raise _curl_http_error(429)
+        if "ID2" in url:
+            raise _curl_http_error(503)
+        return "<html><body><p data-nx-name='P3'>Powierzchnia: 48 m²</p></body></html>"
+
+    monkeypatch.setattr(enrich, "_fetch_html", _fake_fetch)
+    enriched = enrich.enrich_listings(
+        listings,
+        save_html_dir=None,
+        pause_ms=0,
+        timeout_sec=5.0,
+        default_mode="rent",
+        workers=1,
+        database=db_path,
+    )
+    assert enriched[2]["area_sqm"] == 48.0
+
+    con = duckdb.connect(str(db_path))
+    statuses = dict(
+        con.execute(
+            """
+            SELECT source_listing_id, fetch_status
+            FROM bronze.listing_details
+            WHERE source_listing_id IN ('olx-t1', 'olx-t2', 'olx-ok')
+            """
+        ).fetchall()
+    )
+    con.close()
+    assert statuses == {"olx-t1": "http_429", "olx-t2": "http_503", "olx-ok": "ok"}
+
+    # Merge must not overwrite known seller_type or non-generic district with unknown / "Kraków"
+    merged = enrich._merge_listing_with_details(
+        {"seller_segment": "private", "seller_type": "private", "district": "Krowodrza"},
+        {"seller_segment": "unknown", "seller_type": "unknown", "district": "Kraków"},
+        mode="rent",
+    )
+    assert merged["seller_segment"] == "private"
+    assert merged["seller_type"] == "private"
+    assert merged["district"] == "Krowodrza"

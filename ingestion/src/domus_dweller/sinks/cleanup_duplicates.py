@@ -3,10 +3,11 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from pathlib import Path
 
 import duckdb
 from dotenv import load_dotenv
+
+from domus_dweller.db import connect_duckdb
 
 VALID_MODES = ("rent", "sale")
 REQUIRED_DEDUP_COLUMNS = (
@@ -41,39 +42,15 @@ def _table_columns(con: duckdb.DuckDBPyConnection, table_name: str) -> list[str]
 
 def _richness_score_sql() -> str:
     terms = [
-        f"CASE WHEN TRY_CAST(raw_json AS JSON)->>'{field}' IS NOT NULL THEN 1 ELSE 0 END"
+        f"CASE WHEN NULLIF(TRIM(TRY_CAST(raw_json AS JSON)->>'{field}'), '') IS NOT NULL "
+        "THEN 1 ELSE 0 END"
         for field in RICHNESS_FIELDS
     ]
     return "(\n            " + " +\n            ".join(terms) + "\n        )"
 
 
 def _connect_duckdb(*, database: str, token: str | None) -> duckdb.DuckDBPyConnection:
-    load_dotenv()
-    resolved_token = token or os.getenv("MOTHERDUCK_TOKEN")
-    is_local = (
-        not resolved_token
-        or resolved_token.lower() == "local"
-        or database.endswith((".duckdb", ".db"))
-        or Path(database).exists()
-    )
-    if is_local:
-        return duckdb.connect(database)
-
-    try:
-        return duckdb.connect(f"md:{database}?token={resolved_token}")
-    except Exception as exc:
-        err_msg = str(exc)
-        if "PERMISSION_DENIED" in err_msg or "CREATE_SLT" in err_msg:
-            print(
-                "\n[ERROR] MotherDuck authentication failed "
-                "(PERMISSION_DENIED, RPC 'CREATE_SLT').\n"
-                "The MOTHERDUCK_TOKEN is missing, revoked, deleted, or expired.\n"
-                "Please verify your token in the MotherDuck Web Console "
-                "(Settings -> Access Tokens)\n"
-                "and update the MOTHERDUCK_TOKEN environment variable / GitHub secret.\n",
-                file=sys.stderr,
-            )
-        raise
+    return connect_duckdb(database, token=token)
 
 
 def _cleanup_mode(
